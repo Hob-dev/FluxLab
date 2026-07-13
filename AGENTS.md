@@ -22,13 +22,16 @@ The Python service is authoritative for magnetic-field values. The frontend conv
 ├── timeline.md                # Chronological project history
 ├── start-simulator.ps1        # Starts Python API and local web interface
 ├── app/
-│   ├── simulator.tsx          # Main client UI, scene state, 3D rendering, sensor models
+│   ├── simulator.tsx          # Main client UI, scene state, 3D rendering, sensor panels
+│   ├── sensor-models.ts       # Datasheet definitions and deterministic transfer functions
+│   ├── sensor-models.test.ts  # Node tests for Hall/TMR calculations and range handling
 │   ├── globals.css            # Complete FluxLab visual system and responsive layout
 │   ├── page.tsx               # App route and page metadata
 │   ├── layout.tsx             # Root document, fonts, and site metadata
 │   └── chatgpt-auth.ts        # Unused Sites starter helper; not part of FluxLab runtime
 ├── backend/
 │   ├── main.py                # FastAPI schema, Magpylib adapter, sampling, field-line tracing
+│   ├── test_main.py           # Physics tests for rotated sensing-center observers
 │   └── requirements.txt       # Pinned Python runtime dependencies
 ├── build/
 │   └── sites-vite-plugin.ts   # Bundled Sites/Vite integration
@@ -92,14 +95,15 @@ Magpylib 5 uses SI units. `build_sources()` converts millimetres to metres and m
 
 `sample_field()` calls `magpy.getB(sources, observers, sumup=True)`. `sumup=True` is essential: every observer receives the vector sum of all visible magnets.
 
-All sensor positions are sent in one request and evaluated as a batch. The global field at each sensor is then rotated into that sensor's local coordinate frame. The API returns a dictionary keyed by sensor ID:
+All sensor sensing centers are sent in one request and evaluated as a batch. The frontend supplies the model's package-center-relative `sensing_offset`; the backend rotates that offset with the package, adds it to the package position, samples there, and then rotates the global field into the sensor's local coordinate frame. The API returns a dictionary keyed by sensor ID:
 
 ```json
 {
   "sensor_fields": {
     "sensor-1": {
       "local": [0.0, 0.0, -90.8],
-      "global": [0.0, 0.0, -90.8]
+      "global": [0.0, 0.0, -90.8],
+      "sample_position": [-0.27, -0.04, -3.77]
     }
   }
 }
@@ -130,14 +134,14 @@ Changing these limits can make live editing noticeably slower. Measure response 
 - New probes are offset in Y so they do not initially overlap.
 - Clicking a sensor package in 3D or its scene-list entry selects it.
 
-`SENSOR_MODELS` contains four system-level abstractions:
+`app/sensor-models.ts` contains the two currently qualified part models:
 
-- TI TMAG5170 A1, 12-bit three-axis Hall field model
-- TDK TAD2141, digital TMR angle model
-- generic two-axis analog Hall model
-- generic analog TMR bridge model
+- TI TMAG5170 A1: three-axis Hall field model; selectable ±25/±50/±100 mT range; signed fast-mode 12-bit codes stored in the upper bits of a 16-bit two's-complement result; DGK VSSOP-8 body/lead envelope; and the datasheet Hall-center location.
+- TDK TAD2141-BIDB: two-axis TMR angle model; 12-bit encoder result; ideal internal sine/cosine bridge diagnostics; 20–80 mT normal, 80–120 mT extended, and 200 mT absolute-maximum checks; and the TSSOP-16 package envelope.
 
-These are transfer-function approximations, not semiconductor, magnetic tunnel junction, amplifier-noise, or package-level simulations. When adding a real part:
+The TDK datasheet does not specify die-center depth, so FluxLab documents and uses the package geometric center. The TDK operating-field table assumes zero vertical field; a nonzero Bz is reported as unqualified rather than assigned an invented tolerance. Datasheet error, noise, temperature, and timing values are not randomized into either output.
+
+These are deterministic transfer-function models, not semiconductor, magnetic tunnel junction, amplifier-noise, or Monte Carlo simulations. When adding a real part:
 
 1. use the manufacturer's current datasheet;
 2. retain its source URL and operating range;
@@ -158,13 +162,13 @@ If the request or response schema changes, update the Pydantic models in `backen
 
 ## Project JSON format
 
-The current saved format is version 2 and contains:
+The current saved format is version 3 and contains:
 
 - `magnets`: array of magnet records
 - `sensors`: array of independently configured probes
 - `view`: field-plane choice and offset
 
-The importer intentionally accepts the older single `sensor` format. Preserve backward compatibility when evolving the file format, or add an explicit migration function.
+Each sensor stores its selected datasheet model and the TMAG5170 range setting. The importer intentionally accepts the older single `sensor` format, version-2 arrays, and maps the former generic Hall/TMR IDs to the two qualified models. Preserve backward compatibility when evolving the file format, or add an explicit migration function.
 
 ## Running and validating
 
@@ -182,10 +186,11 @@ Useful checks:
 npm run lint
 npm run build
 npm test
+.\.venv\Scripts\python.exe -m unittest backend.test_main -v
 Invoke-RestMethod http://127.0.0.1:8000/api/health
 ```
 
-`npm test` currently aliases the production build; there is not yet a dedicated unit-test suite. For physics changes, also verify at least:
+`npm test` runs the focused Node sensor-transfer tests and the production build. The Python command covers rotated sensing offsets and field changes at displaced observers. For physics changes, also verify at least:
 
 - one magnet gives a finite field with the expected sign on its axis;
 - two identical colocated sources give twice the field;
@@ -236,5 +241,7 @@ Before finishing a change:
 
 - `e3d9cf2` — Build interactive multi-magnet sensor simulator
 - `83f0b88` — Support multiple independent sensor probes
+- `87e5583` — Document repository architecture and project timeline
+- `481c8f2` — Merge the GitHub repository's initial main branch before publishing local history
 
 Use concise, outcome-oriented commit subjects. Do not rewrite or squash existing history unless the user explicitly asks.

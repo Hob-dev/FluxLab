@@ -28,6 +28,7 @@ class Sensor(BaseModel):
     name: str
     position: list[float] = Field(min_length=3, max_length=3)
     rotation: list[float] = Field(min_length=3, max_length=3)
+    sensing_offset: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
 
 
 class SimulationRequest(BaseModel):
@@ -152,14 +153,19 @@ def simulate(request: SimulationRequest):
     sources = build_sources(request.magnets)
     sensor_fields = {}
     if request.sensors:
-        sensor_positions = np.asarray([sensor.position for sensor in request.sensors], dtype=float)
+        sensor_positions = np.asarray([
+            np.asarray(sensor.position, dtype=float)
+            + Rotation.from_euler("xyz", sensor.rotation, degrees=True).apply(sensor.sensing_offset)
+            for sensor in request.sensors
+        ], dtype=float)
         global_fields = sample_field(sources, sensor_positions)
-        for sensor, sensor_global in zip(request.sensors, global_fields, strict=True):
+        for sensor, sensor_position, sensor_global in zip(request.sensors, sensor_positions, global_fields, strict=True):
             sensor_rotation = Rotation.from_euler("xyz", sensor.rotation, degrees=True)
             sensor_local = sensor_rotation.inv().apply(sensor_global)
             sensor_fields[sensor.id] = {
                 "local": sensor_local.tolist(),
                 "global": sensor_global.tolist(),
+                "sample_position": sensor_position.tolist(),
             }
 
     points = plane_points(request.plane, request.plane_offset, request.span, request.resolution)

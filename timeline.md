@@ -1,0 +1,24 @@
+# FluxLab Chronological Timeline
+
+All timestamps are local to `America/Los_Angeles` and use Pacific Daylight Time (UTC-07:00). Durations are elapsed wall-clock intervals between the recorded start and end, not a claim of uninterrupted active work.
+
+The earliest interval is reconstructed from the TIMSS export filename, repository file creation times, development-server logs, and conversation history. Git commit times are exact and are identified in the work details.
+
+| Date | Start | End | Duration | Topics | Work details |
+|---|---:|---:|---:|---|---|
+| 2026-07-12 | 16:58 | 18:06 | 1h 08m | Discovery, TIMSS limitations, architecture | Reviewed the exported TIMSS 3.5.0 JSON containing one cylindrical magnet and one TMAG5111 sensor. Established that direct Magpylib use could support multiple magnets and generic observers. Explained field superposition, local sensor axes, Hall-effect transfer functions, TMR bridge/angle behavior, and the boundary between analytical magnet calculations and FEM. Planned a React/Three.js interface with a Python Magpylib service. Start time is reconstructed from the export filename; end time is the creation time of the initialized repository files. |
+| 2026-07-12 | 18:06 | 18:13 | 0h 07m | Repository bootstrap, runtime setup | Initialized the Vinext/Sites project, installed frontend dependencies, created a Python virtual environment, and installed Magpylib, FastAPI, and Uvicorn. Worked around the machine's default Node 20 runtime by invoking Node 22 through package scripts. Started the local frontend and physics services. Times are derived from file creation metadata and development-server logs. |
+| 2026-07-12 | 18:13 | 18:32 | 0h 19m | Core simulator implementation | Built the XYZ scene, magnet list and inspector, cylinder/cuboid geometry, movement and rotation controls, vector plane, combined-field-line visualization, project JSON import/export, live field readouts, Hall/TMR transfer models, FastAPI request schemas, Magpylib source construction, batched observer sampling, and vectorized field-line integration. Improved field-line response from multi-second per-point tracing to batched updates suitable for interactive use. End time is reconstructed from the last package/dependency update before validation. |
+| 2026-07-12 | 18:32 | 18:52 | 0h 20m | Debugging, sensor lifecycle, validation | Corrected Three.js near-plane clipping that hid the millimetre-scale 3D scene. Added sensor deletion and re-adding, prevented empty-canvas clicks from accidentally selecting the probe, documented startup and modeling boundaries, removed obsolete starter UI, and validated lint, production build, browser runtime, Magpylib field direction, and two-source superposition. Created Git commit `e3d9cf2` at 18:52:48: “Build interactive multi-magnet sensor simulator.” |
+| 2026-07-12 | 18:52 | 18:59 | 0h 07m | Multiple sensors, API evolution, Git hygiene | Replaced the single probe with an array of independent probes. Added per-probe IDs, names, position, rotation, Hall/TMR model selection, 3D selection, deletion, and keyed results. Updated the API to batch all observer points and rotate each global field into the corresponding local frame. Upgraded project JSON to version 2 while preserving legacy single-sensor import. Ignored Python bytecode and removed a previously tracked cache file. Browser-tested adding, selecting, reading, and deleting probes. Created Git commit `83f0b88` at 18:59:50: “Support multiple independent sensor probes.” |
+| 2026-07-12 | 18:59 | 19:13 | 0h 14m | Stabilization and handoff review | Confirmed a clean Git worktree after the two commits, reviewed the live application state, repository structure, dependency manifests, startup scripts, API contract, hosting scaffold, and known model limitations in preparation for agent-facing documentation. The end time is the recorded start of the documentation request. |
+| 2026-07-12 | 19:13 | 19:15 | 0h 02m | Agent documentation, historical record | Added `AGENTS.md` with the repo purpose, architecture, layout, dependency roles, Magpylib unit contract, API and JSON formats, sensor-model rules, validation commands, modeling boundaries, performance constraints, Git guidance, and an agent completion checklist. Added this chronological timeline. End time was captured immediately after drafting the agent guide. |
+
+## Maintenance rules
+
+- Append new completed work as additional rows; do not silently rewrite earlier history.
+- Record local start and end times and calculate elapsed duration.
+- Use the commit timestamp as the authoritative end when a row culminates in a commit.
+- If a time is inferred from file metadata, logs, or conversation context, say so in the work details.
+- Include affected subsystems, important decisions, validation performed, and commit hashes when available.
+- Keep planned or incomplete work out of the completed timeline; track it separately until it is done.

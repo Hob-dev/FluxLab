@@ -102,3 +102,33 @@ class SensorSamplingTests(TestCase):
             field["global"],
             np.mean([channel["global"] for channel in field["channel_fields"]], axis=0),
         )
+
+    def test_ti_tmag5253_slide_by_reference_is_close_to_published_peak_field(self):
+        sensor = Sensor(
+            id="tmag5253",
+            name="TI TMAG5253 BA3 reference sensor",
+            position=[0, 0, 0],
+            rotation=[0, 0, 0],
+            sensing_offset=[0, 0, 0.07],
+        )
+
+        peak_fields = []
+        for x in (-3.1, 3.1):
+            magnet = Magnet(
+                id="magnet",
+                name="TI 5 mm N52 slide magnet",
+                shape="cuboid",
+                position=[x, 0, 5.7],
+                rotation=[0, 90, 0],
+                dimensions=[5, 5, 5],
+                remanence=1441.3,
+                materialId="ndfeb-sintered",
+                gradeId="N52",
+                remanenceBand="average",
+                temperatureC=25,
+            )
+            request = SimulationRequest(magnets=[magnet], sensors=[sensor], field_lines=False)
+            peak_fields.append(simulate(request)["sensor_fields"]["tmag5253"]["local"][2])
+
+        np.testing.assert_allclose(peak_fields, [-66.197, 66.197], atol=0.05)
+        self.assertTrue(all(abs(abs(field) - 80) / 80 < 0.2 for field in peak_fields))

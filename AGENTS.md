@@ -42,6 +42,7 @@ The Python service is authoritative for magnetic-field values. The frontend conv
 ├── db/                        # Empty optional Drizzle database scaffold
 ├── drizzle/                   # Empty migration metadata scaffold
 ├── examples/d1/               # Optional starter example; not used by FluxLab
+├── examples/ti-tmag5253-slide-by.json # Importable TI reference benchmark
 ├── public/                    # Static icons
 ├── .openai/hosting.json       # Sites capability declaration; D1 and R2 are currently disabled
 ├── package.json               # Frontend dependencies and validation commands
@@ -172,6 +173,12 @@ These are deterministic transfer-function models, not semiconductor, magnetic tu
 4. state whether a value was specified, fitted, or assumed;
 5. add range and saturation behavior rather than extrapolating indefinitely.
 
+## Reference benchmark
+
+The left sidebar can load a TI TMAG5253 slide-by reference case based on the manufacturer's typical-application example. TI publishes an N52 5 x 5 x 5 mm magnet, 20 mm travel, a 3.0 mm package-top-to-magnet air gap, a 0.13 mm Hall-element depth, TMAG5253BA3 at 3.3 V, and a ±80 mT peak at 25 °C. FluxLab applies those dimensions directly with average catalog N52 remanence corrected to 25 °C; it does not fit the geometry to the target. The preset starts at the negative modeled peak near x = -3.1 mm and provides -10/-3.1/0/+3.1/+10 mm sweep buttons. Magpylib predicts approximately ±66.2 mT, about 17% below TI's example, and the ideal BA3 transfer produces about 0.657/1.650/2.643 V at the negative peak, center, and positive peak.
+
+The importable copy is `examples/ti-tmag5253-slide-by.json`. The backend regression test locks the modeled peaks to ±66.197 mT and requires them to remain within 20% of TI's ±80 mT reference using the datasheet sensing-center offset.
+
 ## API contract
 
 The service runs at `http://127.0.0.1:8000`.
@@ -192,6 +199,8 @@ The current saved format is version 5 and contains:
 - `view`: field-plane choice and offset
 
 Each magnet stores `materialId`, `gradeId`, `remanenceBand`, `temperatureC`, and the calculated `remanence`. Each sensor stores its selected datasheet model and, where applicable, its device range option. The importer intentionally accepts older single-`sensor` files, version-2/3/4 arrays, and former generic Hall/TMR IDs. It validates range values against the selected part and restores a model-appropriate default when an older setting is incompatible. Magnets without material metadata are imported as `custom`, preserving their exact old remanence instead of silently assigning a grade. Preserve these migrations when evolving the file format, or add an explicit migration function.
+
+Reference examples may add a top-level `reference.id`. The optional metadata restores the matching benchmark comparison panel when a reference project is saved and reopened; ordinary projects omit it.
 
 ## Running and validating
 

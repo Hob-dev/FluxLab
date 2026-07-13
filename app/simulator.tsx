@@ -102,6 +102,46 @@ const initialSensors: Sensor[] = [
   { id: "sensor-1", name: "Sensor probe 1", position: [0, 0, -4], rotation: [0, 0, 0], model: "tmag5170-a1", hallRange: 50 },
 ];
 
+const TI_TMAG5253_REFERENCE = {
+  id: "ti-tmag5253-slide-by",
+  source: "https://www.ti.com/lit/ds/symlink/tmag5253.pdf",
+  targetPeakMt: 80,
+  peakPositionMm: 3.1,
+  sweepMm: [-10, -3.1, 0, 3.1, 10] as const,
+  magnetId: "ti-tmag5253-magnet",
+  sensorId: "ti-tmag5253-sensor",
+};
+const tiTmag5253Material = {
+  materialId: "ndfeb-sintered",
+  gradeId: "N52",
+  remanenceBand: "average",
+  temperatureC: 25,
+} satisfies MaterialSettings;
+
+function createTiTmag5253Reference() {
+  const magnet: Magnet = {
+    id: TI_TMAG5253_REFERENCE.magnetId,
+    name: "TI 5 mm N52 slide magnet",
+    shape: "cuboid",
+    position: [-3.1, 0, 5.7],
+    rotation: [0, 90, 0],
+    dimensions: [5, 5, 5],
+    remanence: Number(materialRemanence(tiTmag5253Material).toFixed(3)),
+    ...tiTmag5253Material,
+    polarity: 1,
+    visible: true,
+  };
+  const sensor: Sensor = {
+    id: TI_TMAG5253_REFERENCE.sensorId,
+    name: "TI TMAG5253 BA3 reference sensor",
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    model: "tmag5253",
+    hallRange: 80,
+  };
+  return { magnets: [magnet], sensors: [sensor] };
+}
+
 const round = (value: number, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) : "—";
 const magnitude = (v: Vec3) => Math.hypot(v[0], v[1], v[2]);
 const rangeLabel = (range: [number, number], unit: string) => range[0] === range[1]
@@ -379,6 +419,7 @@ export default function Simulator() {
   const [showLines, setShowLines] = useState(true);
   const [showArrows, setShowArrows] = useState(true);
   const [transformMode, setTransformMode] = useState<"translate" | "rotate">("translate");
+  const [referenceExample, setReferenceExample] = useState<string | null>(null);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
   const [switchStates, setSwitchStates] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
@@ -489,8 +530,29 @@ export default function Simulator() {
     setSelectedId(id);
   };
 
+  const loadTiTmag5253Reference = () => {
+    const example = createTiTmag5253Reference();
+    setMagnets(example.magnets);
+    setSensors(example.sensors);
+    setSelectedId(TI_TMAG5253_REFERENCE.sensorId);
+    setPlane("xz");
+    setPlaneOffset(0);
+    setShowLines(true);
+    setShowArrows(true);
+    setReferenceExample(TI_TMAG5253_REFERENCE.id);
+    setError("");
+  };
+
+  const setTiTmag5253SweepPosition = (x: number) => {
+    setMagnets((items) => items.map((magnet) => magnet.id === TI_TMAG5253_REFERENCE.magnetId
+      ? { ...magnet, position: [x, magnet.position[1], magnet.position[2]] as Vec3 }
+      : magnet));
+    setSelectedId(TI_TMAG5253_REFERENCE.sensorId);
+  };
+
   const exportProject = () => {
-    const blob = new Blob([JSON.stringify({ version: 5, magnets, sensors, view: { plane, planeOffset } }, null, 2)], { type: "application/json" });
+    const reference = referenceExample === TI_TMAG5253_REFERENCE.id ? { id: TI_TMAG5253_REFERENCE.id } : undefined;
+    const blob = new Blob([JSON.stringify({ version: 5, magnets, sensors, view: { plane, planeOffset }, ...(reference ? { reference } : {}) }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -540,6 +602,7 @@ export default function Simulator() {
       setPlane(project.view?.plane ?? "xy");
       setPlaneOffset(project.view?.planeOffset ?? 0);
       setSelectedId(project.magnets[0]?.id ?? "");
+      setReferenceExample(project.reference?.id === TI_TMAG5253_REFERENCE.id ? TI_TMAG5253_REFERENCE.id : null);
     } catch { setError("That file is not a valid FluxLab project."); }
     event.target.value = "";
   };
@@ -563,6 +626,15 @@ export default function Simulator() {
     ? calculateTas8240(b, activeField?.channel_fields?.map((channel) => channel.local))
     : null;
   const samplePosition = activeField?.sample_position ?? null;
+  const tiTmag5253Magnet = referenceExample === TI_TMAG5253_REFERENCE.id
+    ? magnets.find((magnet) => magnet.id === TI_TMAG5253_REFERENCE.magnetId) ?? null
+    : null;
+  const tiTmag5253AtPeak = tiTmag5253Magnet
+    ? Math.abs(Math.abs(tiTmag5253Magnet.position[0]) - TI_TMAG5253_REFERENCE.peakPositionMm) < 0.001
+    : false;
+  const tiTmag5253PeakDelta = tiTmag5253AtPeak && activeField
+    ? Math.abs(Math.abs(b[2]) - TI_TMAG5253_REFERENCE.targetPeakMt)
+    : null;
 
   return (
     <main className="app-shell">
@@ -601,7 +673,29 @@ export default function Simulator() {
               <button className="secondary-btn" onClick={() => addMagnet("cuboid")}>+ Cuboid</button>
               <button className="secondary-btn" onClick={addSensor}>+ Sensor</button>
             </div>
+            <button className="secondary-btn reference-loader" onClick={loadTiTmag5253Reference}>Load TI TMAG5253 reference</button>
           </section>
+
+          {referenceExample === TI_TMAG5253_REFERENCE.id && tiTmag5253Magnet && (
+            <section className="side-section reference-card">
+              <div className="section-title" style={{ marginBottom: 8 }}>Reference benchmark</div>
+              <div className="object-name">TI TMAG5253 slide-by application</div>
+              <p className="hint">Move the 5 mm N52 cube across the BA3 sensor over TI&apos;s published 20 mm travel and 3.0 mm package air gap.</p>
+              <div className="reference-metrics">
+                <span>TI peak</span><b>±{TI_TMAG5253_REFERENCE.targetPeakMt.toFixed(1)} mT</b>
+                <span>FluxLab Bz</span><b>{activeField ? `${round(b[2], 3)} mT` : "Calculating"}</b>
+                <span>BA3 output</span><b>{analogHallResult ? `${round(analogHallResult.outputV, 3)} V` : "—"}</b>
+                <span>Peak difference</span><b>{tiTmag5253PeakDelta === null ? "Move to ±3.1 mm" : `${round(tiTmag5253PeakDelta, 3)} mT (${round(tiTmag5253PeakDelta / TI_TMAG5253_REFERENCE.targetPeakMt * 100, 1)}%)`}</b>
+              </div>
+              <div className="reference-sweep" aria-label="Reference magnet sweep positions">
+                {TI_TMAG5253_REFERENCE.sweepMm.map((x) => (
+                  <button key={x} className={tiTmag5253Magnet.position[0] === x ? "primary-btn" : "secondary-btn"} onClick={() => setTiTmag5253SweepPosition(x)}>{x > 0 ? "+" : ""}{x} mm</button>
+                ))}
+              </div>
+              <p className="reference-note">No gap fitting: the model uses TI&apos;s N52 grade, 5 mm cube, 3.0 mm package gap, 0.13 mm sensing depth, and 25 °C condition. Average catalog remanence is the only material choice.</p>
+              <a className="datasheet-link" href={TI_TMAG5253_REFERENCE.source} target="_blank" rel="noreferrer">Open TI reference datasheet ↗</a>
+            </section>
+          )}
 
           <section className="side-section">
             <div className="section-title" style={{ marginBottom: 10 }}>Visualization</div>

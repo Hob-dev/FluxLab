@@ -19,6 +19,7 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 - TDK TAS8240-BAAA redundant analog TMR angle model with two physical sensing sites and four bridge outputs
 - Datasheet package envelopes, pin/pad spans, local axes, and single- or multi-site sensing-center sampling
 - Live digital Hall, analog Hall, Hall-switch hysteresis, and TMR sine/cosine diagnostic graphs
+- A reusable TI TMAG5253 slide-by reference benchmark with a live published-versus-simulated comparison
 - Save and open FluxLab project JSON files
 
 ## Start the simulator
@@ -30,6 +31,12 @@ Open PowerShell in this folder and run:
 ```
 
 Then open `http://localhost:3000`. The script starts both the Magpylib physics service and the web interface.
+
+## Real-world reference benchmark
+
+Select **Load TI TMAG5253 reference** under Scene objects to recreate the typical slide-by application from the [TI TMAG5253 datasheet](https://www.ti.com/lit/ds/symlink/tmag5253.pdf). TI specifies an N52 5 x 5 x 5 mm magnet, 20 mm of travel, a 3.0 mm gap from the package top to the magnet, a 0.13 mm Hall-element depth, a TMAG5253BA3 sensor at 3.3 V, and approximately ±80 mT peak field at 25 °C.
+
+FluxLab uses those dimensions directly, with average catalog N52 remanence corrected to 25 °C; no distance is fitted to the result. The analytical model predicts a peak near x = ±3.1 mm of approximately ±66.2 mT, about 17% below TI's ±80 mT example, and predicts about 0.657 V / 2.643 V at those two peaks with a 1.650 V centered zero crossing. The -10, -3.1, 0, +3.1, and +10 mm buttons sample the published travel. The same project is available as `examples/ti-tmag5253-slide-by.json` for import or external inspection.
 
 ## Model boundary
 

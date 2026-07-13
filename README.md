@@ -12,9 +12,13 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 - Combined 3D field lines and XY/XZ/YZ vector planes
 - Multiple independently movable and rotatable sensor probes with local X/Y/Z readouts
 - TI TMAG5170 A1 signed 12-bit Hall model with selectable ±25/±50/±100 mT range
+- TI TMAG5253 BA low-power Z-axis linear Hall model with four ratiometric range options
+- TI TMAG5231 A1C low-power SOT-23 omnipolar Hall switch with stateful hysteresis
+- TI DRV5055 A3 SOT-23 Z-axis linear Hall model with selectable sensitivity/range
 - TDK TAD2141-BIDB 12-bit TMR angle model with normal, extended, and invalid field regions
-- Datasheet package envelopes, pin spans, local axes, and physical sensing-center sampling
-- Live Hall transfer and TMR sine/cosine diagnostic graphs
+- TDK TAS8240-BAAA redundant analog TMR angle model with two physical sensing sites and four bridge outputs
+- Datasheet package envelopes, pin/pad spans, local axes, and single- or multi-site sensing-center sampling
+- Live digital Hall, analog Hall, Hall-switch hysteresis, and TMR sine/cosine diagnostic graphs
 - Save and open FluxLab project JSON files
 
 ## Start the simulator

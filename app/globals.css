@@ -54,19 +54,6 @@ button { cursor: pointer; }
 .canvas-wrap { position: absolute; inset: 0; }
 .view-toolbar { position: absolute; left: 14px; top: 14px; display: flex; gap: 6px; z-index: 3; }
 .view-toolbar button { background: rgba(251,250,246,.92); backdrop-filter: blur(8px); }
-.view-cube-control { position: absolute; top: 14px; right: 14px; z-index: 4; width: 126px; padding: 7px; border: 1px solid rgba(156,166,159,.72); border-radius: 10px; background: rgba(251,250,246,.9); box-shadow: 0 5px 16px rgba(18,33,28,.08); backdrop-filter: blur(8px); }
-.view-cube-heading { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 9px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
-.view-cube-heading button, .view-cube-opposites button { border: 1px solid var(--line); border-radius: 5px; background: rgba(255,255,255,.72); color: var(--muted); font-size: 8px; font-weight: 600; text-transform: uppercase; }
-.view-cube-heading button { padding: 3px 6px; }
-.view-cube-stage { width: 86px; height: 68px; margin: -1px auto 1px; perspective: 190px; }
-.view-cube-shape { position: relative; top: 13px; left: 21px; width: 44px; height: 44px; transform: rotateX(-24deg) rotateY(-36deg); transform-style: preserve-3d; }
-.view-cube-face { position: absolute; inset: 0; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 1px solid #9ca69f; background: rgba(251,250,246,.96); color: var(--ink); font-size: 7px; font-weight: 700; letter-spacing: .035em; backface-visibility: hidden; }
-.view-cube-face:hover, .view-cube-face.active, .view-cube-heading button:hover, .view-cube-heading button.active, .view-cube-opposites button:hover, .view-cube-opposites button.active { border-color: var(--green); background: var(--mint); color: var(--green-dark); }
-.view-cube-front { transform: translateZ(22px); }
-.view-cube-right { transform: rotateY(90deg) translateZ(22px); }
-.view-cube-top { transform: rotateX(90deg) translateZ(22px); }
-.view-cube-opposites { display: grid; grid-template-columns: repeat(3,1fr); gap: 4px; }
-.view-cube-opposites button { padding: 4px 2px; }
 .legend { position: absolute; bottom: 13px; left: 14px; z-index: 3; background: rgba(251,250,246,.9); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; display: flex; gap: 12px; font-size: 11px; color: var(--muted); }
 .legend-item { display: flex; align-items: center; gap: 5px; }
 .swatch { width: 12px; height: 3px; border-radius: 2px; }

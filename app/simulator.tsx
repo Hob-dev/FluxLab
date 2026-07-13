@@ -1,9 +1,8 @@
 "use client";
 
-import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { Canvas } from "@react-three/fiber";
 import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei";
 import * as THREE from "three";
-import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   calculateTad2141,
@@ -28,8 +27,6 @@ import {
 
 type Vec3 = [number, number, number];
 type Shape = "cylinder" | "cuboid";
-type CameraView = "iso" | "front" | "back" | "left" | "right" | "top" | "bottom";
-type CameraViewRequest = { id: number; view: CameraView; direction: Vec3 };
 
 type Magnet = {
   id: string;
@@ -58,15 +55,6 @@ type Simulation = {
 
 const API = "http://127.0.0.1:8000";
 const defaultRemanence = materialRemanence(DEFAULT_MATERIAL_SETTINGS);
-const CAMERA_DIRECTIONS: Record<CameraView, Vec3> = {
-  iso: [1, 1, 1],
-  front: [0, 0, 1],
-  back: [0, 0, -1],
-  left: [-1, 0, 0],
-  right: [1, 0, 0],
-  top: [0, 1, 0],
-  bottom: [0, -1, 0],
-};
 
 const initialMagnets: Magnet[] = [
   {
@@ -218,77 +206,6 @@ function FieldArrow({ point, vector, max }: { point: Vec3; vector: Vec3; max: nu
   return <primitive object={object} />;
 }
 
-function SceneCameraControls({ request }: { request: CameraViewRequest | null }) {
-  const { camera, invalidate } = useThree();
-  const controls = useRef<OrbitControlsImpl>(null);
-  const animation = useRef<{
-    elapsed: number;
-    start: THREE.Vector3;
-    end: THREE.Vector3;
-    target: THREE.Vector3;
-    startUp: THREE.Vector3;
-    endUp: THREE.Vector3;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!request) return;
-    const target = controls.current?.target.clone() ?? new THREE.Vector3();
-    const distance = Math.max(camera.position.distanceTo(target), 0.001);
-    const direction = new THREE.Vector3(...request.direction).normalize();
-    const endUp = Math.abs(direction.y) > 0.9
-      ? new THREE.Vector3(0, 0, direction.y > 0 ? -1 : 1)
-      : new THREE.Vector3(0, 1, 0);
-    animation.current = {
-      elapsed: 0,
-      start: camera.position.clone(),
-      end: target.clone().addScaledVector(direction, distance),
-      target,
-      startUp: camera.up.clone(),
-      endUp,
-    };
-    invalidate();
-  }, [camera, invalidate, request]);
-
-  useFrame((_, delta) => {
-    const current = animation.current;
-    if (!current) return;
-    current.elapsed += delta;
-    const progress = Math.min(1, current.elapsed / 0.32);
-    const eased = 1 - (1 - progress) ** 3;
-    camera.position.lerpVectors(current.start, current.end, eased);
-    camera.up.lerpVectors(current.startUp, current.endUp, eased).normalize();
-    camera.lookAt(current.target);
-    invalidate();
-    if (progress === 1) {
-      animation.current = null;
-      controls.current?.update();
-    }
-  });
-
-  return <OrbitControls ref={controls} makeDefault enableDamping dampingFactor={0.08} />;
-}
-
-function ViewCubeControl({ activeView, onView }: { activeView: CameraView; onView: (view: CameraView) => void }) {
-  const face = (view: CameraView, label: string, className: string) => (
-    <button type="button" className={`view-cube-face ${className} ${activeView === view ? "active" : ""}`} aria-label={`${label} view`} title={`${label} view`} onClick={() => onView(view)}>{label}</button>
-  );
-  return (
-    <div className="view-cube-control" role="group" aria-label="Camera views">
-      <div className="view-cube-heading"><span>View</span><button type="button" className={activeView === "iso" ? "active" : ""} onClick={() => onView("iso")} title="Isometric view">ISO</button></div>
-      <div className="view-cube-stage">
-        <div className="view-cube-shape">
-          {face("top", "TOP", "view-cube-top")}
-          {face("front", "FRONT", "view-cube-front")}
-          {face("right", "RIGHT", "view-cube-right")}
-        </div>
-      </div>
-      <div className="view-cube-opposites">
-        {(["left", "back", "bottom"] as CameraView[]).map((view) => <button type="button" className={activeView === view ? "active" : ""} key={view} onClick={() => onView(view)}>{view}</button>)}
-      </div>
-    </div>
-  );
-}
-
 function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onMove, onRotate, transformMode, showArrows, showLines }: {
   magnets: Magnet[];
   sensors: Sensor[];
@@ -302,34 +219,23 @@ function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onM
   showLines: boolean;
 }) {
   const max = simulation?.plane.magnitudes.reduce((a, b) => Math.max(a, b), 0) ?? 1;
-  const requestId = useRef(0);
-  const [activeView, setActiveView] = useState<CameraView>("iso");
-  const [viewRequest, setViewRequest] = useState<CameraViewRequest | null>(null);
-  const selectView = (view: CameraView) => {
-    requestId.current += 1;
-    setActiveView(view);
-    setViewRequest({ id: requestId.current, view, direction: CAMERA_DIRECTIONS[view] });
-  };
   return (
-    <>
-      <Canvas camera={{ position: [0.024, 0.021, 0.025], fov: 43, near: 0.0001, far: 10 }} onPointerMissed={() => onSelect("")}>
-        <color attach="background" args={["#e9e9e3"]} />
-        <ambientLight intensity={1.5} />
-        <directionalLight position={[.02,.03,.04]} intensity={2.2} />
-        <Grid args={[.04, .04]} cellSize={.001} sectionSize={.005} cellColor="#c7cbc5" sectionColor="#9ca69f" fadeDistance={.065} infiniteGrid />
-        <axesHelper args={[.014]} />
-        {magnets.map((magnet) => (
-          <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMove(magnet.id, position); if (transformMode === "rotate") onRotate(magnet.id, rotation); }} transformMode={transformMode} />
-        ))}
-        {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} onSelect={() => onSelect(sensor.id)} />)}
-        {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
-        {showLines && simulation?.lines.map((points, i) => points.length > 1 && (
-          <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={0.78} />
-        ))}
-        <SceneCameraControls request={viewRequest} />
-      </Canvas>
-      <ViewCubeControl activeView={activeView} onView={selectView} />
-    </>
+    <Canvas camera={{ position: [0.024, 0.021, 0.025], fov: 43, near: 0.0001, far: 10 }} onPointerMissed={() => onSelect("")}>
+      <color attach="background" args={["#e9e9e3"]} />
+      <ambientLight intensity={1.5} />
+      <directionalLight position={[.02,.03,.04]} intensity={2.2} />
+      <Grid args={[.04, .04]} cellSize={.001} sectionSize={.005} cellColor="#c7cbc5" sectionColor="#9ca69f" fadeDistance={.065} infiniteGrid />
+      <axesHelper args={[.014]} />
+      {magnets.map((magnet) => (
+        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMove(magnet.id, position); if (transformMode === "rotate") onRotate(magnet.id, rotation); }} transformMode={transformMode} />
+      ))}
+      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} onSelect={() => onSelect(sensor.id)} />)}
+      {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
+      {showLines && simulation?.lines.map((points, i) => points.length > 1 && (
+        <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={0.78} />
+      ))}
+      <OrbitControls makeDefault enableDamping dampingFactor={0.08} />
+    </Canvas>
   );
 }
 

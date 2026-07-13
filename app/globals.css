@@ -32,7 +32,7 @@ button { cursor: pointer; }
 .primary-btn { background: var(--green); border-color: var(--green); color: white; }
 .danger-btn { color: #a33b32; }
 
-.workspace { display: grid; grid-template-columns: 245px minmax(420px,1fr) 300px; min-height: 0; height: calc(100vh - 58px); }
+.workspace { display: grid; grid-template-columns: 245px minmax(0,1fr) 300px; min-height: 0; height: calc(100vh - 58px); overflow: hidden; }
 .sidebar { background: var(--panel); min-height: 0; overflow: auto; }
 .sidebar.left { border-right: 1px solid var(--line); }
 .sidebar.right { border-left: 1px solid var(--line); }
@@ -49,7 +49,7 @@ button { cursor: pointer; }
 .add-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .add-row button { padding: 8px 4px; }
 
-.center { min-width: 0; display: grid; grid-template-rows: minmax(340px, 1fr) 270px; background: #e9e9e3; }
+.center { min-width: 0; overflow: hidden; display: grid; grid-template-rows: minmax(340px, 1fr) 270px; background: #e9e9e3; }
 .viewport { position: relative; min-height: 0; }
 .canvas-wrap { position: absolute; inset: 0; }
 .view-toolbar { position: absolute; left: 14px; top: 14px; display: flex; gap: 6px; z-index: 3; }
@@ -59,15 +59,15 @@ button { cursor: pointer; }
 .swatch { width: 12px; height: 3px; border-radius: 2px; }
 .error-banner { position: absolute; right: 14px; top: 14px; z-index: 4; max-width: 330px; background: #fff0ed; border: 1px solid #e5b1aa; color: #8b352d; border-radius: 9px; padding: 9px 11px; font-size: 12px; }
 
-.results { border-top: 1px solid var(--line); background: var(--panel); display: grid; grid-template-columns: minmax(260px,.72fr) minmax(440px,1.28fr); min-height: 0; }
-.readout-panel { padding: 14px 16px; border-right: 1px solid var(--line); }
+.results { border-top: 1px solid var(--line); background: var(--panel); display: grid; grid-template-columns: minmax(0,.72fr) minmax(0,1.28fr); min-height: 0; overflow: auto; }
+.readout-panel { min-width: 0; padding: 14px 16px; border-right: 1px solid var(--line); }
 .readouts { display: grid; grid-template-columns: repeat(4,1fr); gap: 8px; margin-top: 9px; }
 .readout { padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: #f7f6f1; }
 .readout-label { font: 500 10px var(--font-geist-mono); color: var(--muted); }
 .readout-value { margin-top: 4px; font: 500 17px var(--font-geist-mono); letter-spacing: -.04em; }
 .sample-note { display: flex; justify-content: space-between; gap: 12px; margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; }
 .sample-note strong { color: var(--ink); font: 500 11px var(--font-geist-mono); }
-.sensor-output { padding: 14px 16px; overflow: hidden; }
+.sensor-output { min-width: 0; padding: 14px 16px; overflow: hidden; }
 .output-layout { display: grid; grid-template-columns: minmax(205px,.8fr) minmax(250px,1.2fr); gap: 15px; align-items: start; }
 .output-summary { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
 .output-summary strong { font: 500 24px var(--font-geist-mono); letter-spacing: -.05em; }
@@ -125,8 +125,15 @@ button { cursor: pointer; }
 .mechanical-grid b { font-weight: 500; font-family: var(--font-geist-mono); }
 .divider { height: 1px; background: var(--line); margin: 12px 0; }
 
+@media (max-width: 1240px) {
+  .workspace { grid-template-columns: 220px minmax(0,1fr) 280px; }
+  .center { grid-template-rows: minmax(340px,1fr) minmax(310px,38vh); }
+  .results { grid-template-columns: 1fr; }
+  .readout-panel { border-right: 0; border-bottom: 1px solid var(--line); }
+}
 @media (max-width: 1050px) {
-  .workspace { grid-template-columns: 210px minmax(400px,1fr) 260px; }
+  .workspace { grid-template-columns: 210px minmax(0,1fr) 260px; }
+  .center { grid-template-rows: minmax(320px,1fr) minmax(300px,42vh); }
   .tagline { display: none; }
   .output-layout { grid-template-columns: 1fr; }
   .sensor-chart { display: none; }
@@ -135,8 +142,8 @@ button { cursor: pointer; }
   .workspace { grid-template-columns: 1fr; height: auto; }
   .sidebar.left { order: 2; border-right: 0; border-top: 1px solid var(--line); }
   .sidebar.right { order: 3; border-left: 0; }
-  .center { height: 650px; }
-  .results { grid-template-columns: 1fr; overflow: auto; }
+  .center { height: auto; grid-template-rows: minmax(380px,55vh) auto; }
+  .results { grid-template-columns: 1fr; overflow: visible; }
   .readout-panel { border-right: 0; }
   .readouts { grid-template-columns: repeat(2,1fr); }
   .topbar { padding: 0 10px; }

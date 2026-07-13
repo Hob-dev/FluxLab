@@ -48,9 +48,15 @@ button { cursor: pointer; }
 .visible-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
 .add-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .add-row button { padding: 8px 4px; }
-.reference-loader { width: 100%; margin-top: 8px; color: var(--green-dark); }
+.reference-loader { width: 100%; margin-top: 8px; border: 1px solid #a9cbbd; border-radius: 8px; padding: 9px 30px 9px 9px; background: var(--panel); color: var(--green-dark); font-size: 11px; font-weight: 500; }
+.reference-loader:focus { outline: 2px solid #9ccbb9; border-color: var(--green); }
+.benchmark-library .hint { margin: 7px 0 0; font-size: 9px; }
 .reference-card { background: #f4f7f3; }
 .reference-card .hint { margin: 6px 0 10px; }
+.reference-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.reference-badge { padding: 3px 6px; border-radius: 999px; background: var(--mint); color: var(--green-dark); font-size: 8px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.reference-badge.geometry { background: #e8edf5; color: #405b7e; }
+.reference-badge.fitted { background: #fff1d7; color: #815519; }
 .reference-metrics { display: grid; grid-template-columns: 1fr auto; gap: 5px 8px; padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 10px; }
 .reference-metrics span { color: var(--muted); }
 .reference-metrics b { color: var(--ink); font: 500 10px var(--font-geist-mono); text-align: right; }

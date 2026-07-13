@@ -132,3 +132,94 @@ class SensorSamplingTests(TestCase):
 
         np.testing.assert_allclose(peak_fields, [-66.197, 66.197], atol=0.05)
         self.assertTrue(all(abs(abs(field) - 80) / 80 < 0.2 for field in peak_fields))
+
+    def test_ti_tmag5253_head_on_reference_uses_published_endpoint_geometry(self):
+        sensor = Sensor(
+            id="tmag5253",
+            name="TI TMAG5253 BA3 head-on sensor",
+            position=[0, 0, 0],
+            rotation=[0, 0, 0],
+            sensing_offset=[0, 0, 0.07],
+        )
+
+        fields = []
+        for magnet_center_z in (12.7, 7.7):
+            magnet = Magnet(
+                id="magnet",
+                name="TI 5 mm N45 head-on magnet",
+                shape="cuboid",
+                position=[0, 0, magnet_center_z],
+                rotation=[0, 0, 0],
+                dimensions=[5, 5, 5],
+                remanence=1341.9,
+                materialId="ndfeb-sintered",
+                gradeId="N45",
+                remanenceBand="average",
+                temperatureC=25,
+            )
+            request = SimulationRequest(magnets=[magnet], sensors=[sensor], field_lines=False)
+            fields.append(simulate(request)["sensor_fields"]["tmag5253"]["local"][2])
+
+        np.testing.assert_allclose(fields, [13.182, 57.950], atol=0.05)
+        self.assertLess(abs(fields[0] - 13) / 13, 0.02)
+        self.assertLess(abs(fields[1] - 80) / 80, 0.3)
+
+    def test_ti_drv5055_fitted_reference_reproduces_published_maximum(self):
+        sensor = Sensor(
+            id="drv5055",
+            name="TI DRV5055 A3 fitted sensor",
+            position=[0, 0, 0],
+            rotation=[0, 0, 0],
+            sensing_offset=[0, 0, -0.09],
+        )
+
+        endpoint_fields = []
+        for x in (-6, 6):
+            magnet = Magnet(
+                id="magnet",
+                name="TI 15 mm fitted slide magnet",
+                shape="cuboid",
+                position=[x, 0, 5.176],
+                rotation=[0, 90, 0],
+                dimensions=[5, 5, 15],
+                remanence=1187.83,
+                materialId="ndfeb-sintered",
+                gradeId="N35",
+                remanenceBand="average",
+                temperatureC=25,
+            )
+            request = SimulationRequest(magnets=[magnet], sensors=[sensor], field_lines=False)
+            endpoint_fields.append(simulate(request)["sensor_fields"]["drv5055"]["local"][2])
+
+        np.testing.assert_allclose(endpoint_fields, [-75.006, 75.006], atol=0.05)
+
+    def test_ti_tmag5170_quad_reference_preserves_pitch_and_airgap(self):
+        sensors = []
+        for index, center_x in enumerate((-37.5, -12.5, 12.5, 37.5), start=1):
+            sensors.append(Sensor(
+                id=f"sensor-{index}",
+                name=f"TI TMAG5170 sensor {index}",
+                position=[center_x + 0.27, 0.04, 0],
+                rotation=[0, 0, 0],
+                sensing_offset=[-0.27, -0.04, 0.23],
+            ))
+        magnet = Magnet(
+            id="magnet",
+            name="TI N45-1350 encoder disc",
+            shape="cylinder",
+            position=[-37.5, 0, -16.47],
+            rotation=[0, 0, 0],
+            dimensions=[25, 3],
+            remanence=1341.9,
+            materialId="ndfeb-sintered",
+            gradeId="N45",
+            remanenceBand="average",
+            temperatureC=25,
+        )
+
+        fields = simulate(SimulationRequest(magnets=[magnet], sensors=sensors, field_lines=False))["sensor_fields"]
+        centers = np.asarray([fields[f"sensor-{index}"]["sample_position"] for index in range(1, 5)])
+
+        np.testing.assert_allclose(np.diff(centers[:, 0]), [25, 25, 25], atol=1e-10)
+        self.assertAlmostEqual(centers[0, 2] - (magnet.position[2] + 1.5), 15.2)
+        self.assertAlmostEqual(fields["sensor-1"]["local"][2], 34.846, places=3)

@@ -1,0 +1,45 @@
+{
+  "version": 5,
+  "name": "TI DRV5055 fitted slide-by reference",
+  "reference": {
+    "id": "ti-drv5055-slide-by",
+    "source": "https://www.ti.com/lit/ds/symlink/drv5055.pdf",
+    "publishedMagnetMm": [15, 5, 5],
+    "publishedTravelMm": 12,
+    "publishedPeakFieldMt": 75,
+    "assumedMagnetGrade": "N35 average",
+    "fittedPackageAirGapMm": 2.116,
+    "temperatureC": 25
+  },
+  "magnets": [
+    {
+      "id": "ti-drv5055-slide-magnet",
+      "name": "TI 15 mm fitted slide magnet",
+      "shape": "cuboid",
+      "position": [-6, 0, 5.176],
+      "rotation": [0, 90, 0],
+      "dimensions": [5, 5, 15],
+      "remanence": 1187.83,
+      "materialId": "ndfeb-sintered",
+      "gradeId": "N35",
+      "remanenceBand": "average",
+      "temperatureC": 25,
+      "polarity": 1,
+      "visible": true
+    }
+  ],
+  "sensors": [
+    {
+      "id": "ti-drv5055-slide-sensor",
+      "name": "TI DRV5055 A3 fitted sensor",
+      "position": [0, 0, 0],
+      "rotation": [0, 0, 0],
+      "model": "drv5055-a3",
+      "hallRange": 85
+    }
+  ],
+  "view": {
+    "plane": "xz",
+    "planeOffset": 0
+  }
+}

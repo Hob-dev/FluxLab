@@ -19,7 +19,7 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 - TDK TAS8240-BAAA redundant analog TMR angle model with two physical sensing sites and four bridge outputs
 - Datasheet package envelopes, pin/pad spans, local axes, and single- or multi-site sensing-center sampling
 - Live digital Hall, analog Hall, Hall-switch hysteresis, and TMR sine/cosine diagnostic graphs
-- A reusable TI TMAG5253 slide-by reference benchmark with a live published-versus-simulated comparison
+- A four-case reference benchmark library with direct, geometry-only, and fitted comparisons
 - Save and open FluxLab project JSON files
 
 ## Start the simulator
@@ -32,11 +32,16 @@ Open PowerShell in this folder and run:
 
 Then open `http://localhost:3000`. The script starts both the Magpylib physics service and the web interface.
 
-## Real-world reference benchmark
+## Real-world reference benchmarks
 
-Select **Load TI TMAG5253 reference** under Scene objects to recreate the typical slide-by application from the [TI TMAG5253 datasheet](https://www.ti.com/lit/ds/symlink/tmag5253.pdf). TI specifies an N52 5 x 5 x 5 mm magnet, 20 mm of travel, a 3.0 mm gap from the package top to the magnet, a 0.13 mm Hall-element depth, a TMAG5253BA3 sensor at 3.3 V, and approximately ±80 mT peak field at 25 °C.
+Use the **Reference benchmarks** dropdown in the left sidebar to replace the scene with one of four reproducible TI cases:
 
-FluxLab uses those dimensions directly, with average catalog N52 remanence corrected to 25 °C; no distance is fitted to the result. The analytical model predicts a peak near x = ±3.1 mm of approximately ±66.2 mT, about 17% below TI's ±80 mT example, and predicts about 0.657 V / 2.643 V at those two peaks with a 1.650 V centered zero crossing. The -10, -3.1, 0, +3.1, and +10 mm buttons sample the published travel. The same project is available as `examples/ti-tmag5253-slide-by.json` for import or external inspection.
+- **TMAG5253 slide-by — Direct:** N52 5 x 5 x 5 mm magnet, 20 mm travel, 3.0 mm package air gap, and a published +/-80 mT peak. With no gap fitting, FluxLab predicts +/-66.2 mT.
+- **TMAG5253 head-on — Direct:** N45 5 x 5 x 5 mm magnet moving from a 10 mm to 5 mm surface gap, with published endpoint fields of 13 mT and 80 mT. FluxLab predicts 13.18 mT and 57.95 mT.
+- **TMAG5170 quad encoder — Geometry:** four 3D Hall sensors on 25 mm centers above a 25 mm x 3 mm N45 disc, with a 15.2 mm Hall-center air gap and 100 mm travel. TI publishes the measured fields as a plot rather than a numeric table, so FluxLab recreates the geometry and range envelope without claiming a numeric error.
+- **DRV5055 slide-by — Fitted:** 15 x 5 x 5 mm NdFeB magnet, 12 mm travel, and a published +/-75 mT maximum. Because TI omits magnet grade and air gap, FluxLab assumes average N35 and fits the gap; this is a reproduction case, not an independent validation.
+
+Each case has live sweep controls, published-versus-simulated metrics where numeric targets exist, an assumption note, and a direct link to the source. Importable copies live in `examples/`.
 
 ## Model boundary
 
@@ -47,6 +52,7 @@ The Hall and TMR outputs are deterministic system-level transfer models based on
 ## Main files
 
 - `app/simulator.tsx` — interactive application, 3D scene, and sensor output panels
+- `app/reference-benchmarks.ts` — benchmark catalog, scene geometry, sweep points, and provenance labels
 - `app/magnet-materials.ts` — manufacturer grade catalog and temperature/remanence calculations
 - `app/sensor-models.ts` — datasheet provenance, package geometry, and transfer calculations
 - `backend/main.py` — Magpylib API, vector sampling, and field-line tracing

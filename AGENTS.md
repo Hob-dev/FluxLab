@@ -23,6 +23,7 @@ The Python service is authoritative for magnetic-field values. The frontend conv
 ├── start-simulator.ps1        # Starts Python API and local web interface
 ├── app/
 │   ├── simulator.tsx          # Main client UI, scene state, 3D rendering, sensor panels
+│   ├── reference-benchmarks.ts # Benchmark geometry, provenance, and sweep definitions
 │   ├── magnet-materials.ts    # Manufacturer magnet grades and temperature/remanence model
 │   ├── magnet-materials.test.ts # Node tests for catalog integrity and temperature math
 │   ├── sensor-models.ts       # Datasheet definitions and deterministic transfer functions
@@ -41,8 +42,8 @@ The Python service is authoritative for magnetic-field values. The frontend conv
 │   └── index.ts               # Vinext/Cloudflare Worker entry point for the web frontend
 ├── db/                        # Empty optional Drizzle database scaffold
 ├── drizzle/                   # Empty migration metadata scaffold
-├── examples/d1/               # Optional starter example; not used by FluxLab
-├── examples/ti-tmag5253-slide-by.json # Importable TI reference benchmark
+├── examples/                  # Importable direct, geometry, and fitted TI benchmarks
+│   └── d1/                    # Optional starter example; not used by FluxLab
 ├── public/                    # Static icons
 ├── .openai/hosting.json       # Sites capability declaration; D1 and R2 are currently disabled
 ├── package.json               # Frontend dependencies and validation commands
@@ -136,7 +137,7 @@ Changing these limits can make live editing noticeably slower. Measure response 
 
 ## Frontend state, magnet materials, and sensor models
 
-`app/simulator.tsx` contains the current product in one client component.
+`app/simulator.tsx` contains the main product UI. Reusable benchmark definitions and scene records live in `app/reference-benchmarks.ts`.
 
 - `magnets` and `sensors` are independent arrays.
 - Object IDs identify list items, selected objects, API results, and saved project records.
@@ -173,11 +174,15 @@ These are deterministic transfer-function models, not semiconductor, magnetic tu
 4. state whether a value was specified, fitted, or assumed;
 5. add range and saturation behavior rather than extrapolating indefinitely.
 
-## Reference benchmark
+## Reference benchmarks
 
-The left sidebar can load a TI TMAG5253 slide-by reference case based on the manufacturer's typical-application example. TI publishes an N52 5 x 5 x 5 mm magnet, 20 mm travel, a 3.0 mm package-top-to-magnet air gap, a 0.13 mm Hall-element depth, TMAG5253BA3 at 3.3 V, and a ±80 mT peak at 25 °C. FluxLab applies those dimensions directly with average catalog N52 remanence corrected to 25 °C; it does not fit the geometry to the target. The preset starts at the negative modeled peak near x = -3.1 mm and provides -10/-3.1/0/+3.1/+10 mm sweep buttons. Magpylib predicts approximately ±66.2 mT, about 17% below TI's example, and the ideal BA3 transfer produces about 0.657/1.650/2.643 V at the negative peak, center, and positive peak.
+The left sidebar has a dedicated benchmark dropdown backed by `app/reference-benchmarks.ts`. Keep the three provenance labels semantically distinct:
 
-The importable copy is `examples/ti-tmag5253-slide-by.json`. The backend regression test locks the modeled peaks to ±66.197 mT and requires them to remain within 20% of TI's ±80 mT reference using the datasheet sensing-center offset.
+- `Direct` means published geometry and a numeric field target are applied without fitting. The TMAG5253 slide-by case predicts +/-66.197 mT against TI's +/-80 mT peak. The head-on case predicts 13.182 mT and 57.950 mT at TI's published 10 mm/5 mm surface-gap endpoints of 13 mT/80 mT.
+- `Geometry` means the mechanical setup is fully recreated but no numeric error is claimed because the manufacturer provides the measured field only as a plot. The TMAG5170 quad case uses four sensing centers at 25 mm pitch, a 25 mm x 3 mm N45 disc, 15.2 mm Hall-center air gap, and 100 mm travel.
+- `Fitted` means at least one unpublished parameter was chosen to reproduce the target. The DRV5055 case assumes average N35 at 25 C and fits a 2.116 mm package-top gap to TI's +/-75 mT endpoint. It must never be described as independent validation.
+
+Each definition supplies magnets, sensors, selected probe, plane, moving axis, sweep samples, source link, comparison labels, and an assumption note. Add new cases there rather than branching the UI. Importable copies live in `examples/`, and a top-level `reference.id` restores the matching comparison card. Backend regressions in `backend/test_main.py` lock the expected fields and the quad pitch/air-gap construction.
 
 ## API contract
 
@@ -252,7 +257,7 @@ Use an FEM tool such as FEMM, COMSOL, or Ansys Maxwell when those effects matter
 
 - The authoritative backend is Python and cannot be deployed as-is in the Cloudflare Worker frontend. A hosted build needs a separately hosted Python API, a compatible service binding, or a different physics runtime.
 - `.openai/hosting.json`, `worker/`, `db/`, `drizzle/`, and `examples/d1/` largely come from the Sites starter. D1 and R2 are disabled, and no database is required by FluxLab today.
-- The whole interactive product is in one large `simulator.tsx`. If it grows, prefer extracting physics API types, scene components, project serialization, and sensor transfer models into focused modules without changing behavior.
+- The main interactive UI remains in a large `simulator.tsx`; benchmark records are already extracted to `reference-benchmarks.ts`. If the UI grows, prefer extracting physics API types, scene components, and project serialization into focused modules without changing behavior.
 - The 3D scene uses metre-scale Three.js coordinates even though UI values are millimetres. The camera near plane must remain much smaller than the scene (`0.0001` currently); a larger default near plane clips the entire scene.
 - Full field-line recomputation is debounced by 160 ms. Preserve responsive previews when adding expensive calculations.
 

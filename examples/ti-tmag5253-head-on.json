@@ -1,0 +1,45 @@
+{
+  "version": 5,
+  "name": "TI TMAG5253 head-on reference",
+  "reference": {
+    "id": "ti-tmag5253-head-on",
+    "source": "https://www.ti.com/lit/ds/symlink/tmag5253.pdf",
+    "publishedMagnetMm": [5, 5, 5],
+    "publishedMagnetGrade": "N45",
+    "publishedTravelMm": 5,
+    "publishedSurfaceGapRangeMm": [10, 5],
+    "publishedFieldRangeMt": [13, 80],
+    "temperatureC": 25
+  },
+  "magnets": [
+    {
+      "id": "ti-tmag5253-head-magnet",
+      "name": "TI 5 mm N45 head-on magnet",
+      "shape": "cuboid",
+      "position": [0, 0, 12.7],
+      "rotation": [0, 0, 0],
+      "dimensions": [5, 5, 5],
+      "remanence": 1341.9,
+      "materialId": "ndfeb-sintered",
+      "gradeId": "N45",
+      "remanenceBand": "average",
+      "temperatureC": 25,
+      "polarity": 1,
+      "visible": true
+    }
+  ],
+  "sensors": [
+    {
+      "id": "ti-tmag5253-head-sensor",
+      "name": "TI TMAG5253 BA3 head-on sensor",
+      "position": [0, 0, 0],
+      "rotation": [0, 0, 0],
+      "model": "tmag5253",
+      "hallRange": 80
+    }
+  ],
+  "view": {
+    "plane": "xz",
+    "planeOffset": 0
+  }
+}

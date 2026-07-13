@@ -1,0 +1,70 @@
+{
+  "version": 5,
+  "name": "TI TMAG5170 quad encoder geometry reference",
+  "reference": {
+    "id": "ti-tmag5170-quad-encoder",
+    "source": "https://www.ti.com/document-viewer/lit/html/TIDUF78",
+    "publishedMagnetMm": [25, 3],
+    "publishedMagnetGrade": "N45-1350",
+    "publishedTravelMm": 100,
+    "publishedSensorPitchMm": 25,
+    "publishedHallCenterGapMm": 15.2,
+    "sensorCount": 4,
+    "temperatureC": 25
+  },
+  "magnets": [
+    {
+      "id": "ti-tmag5170-encoder-magnet",
+      "name": "TI N45-1350 encoder disc",
+      "shape": "cylinder",
+      "position": [-50, 0, -16.47],
+      "rotation": [0, 0, 0],
+      "dimensions": [25, 3],
+      "remanence": 1341.9,
+      "materialId": "ndfeb-sintered",
+      "gradeId": "N45",
+      "remanenceBand": "average",
+      "temperatureC": 25,
+      "polarity": 1,
+      "visible": true
+    }
+  ],
+  "sensors": [
+    {
+      "id": "ti-tmag5170-sensor-1",
+      "name": "TI TMAG5170 sensor 1",
+      "position": [-37.23, 0.04, 0],
+      "rotation": [0, 0, 0],
+      "model": "tmag5170-a1",
+      "hallRange": 50
+    },
+    {
+      "id": "ti-tmag5170-sensor-2",
+      "name": "TI TMAG5170 sensor 2",
+      "position": [-12.23, 0.04, 0],
+      "rotation": [0, 0, 0],
+      "model": "tmag5170-a1",
+      "hallRange": 50
+    },
+    {
+      "id": "ti-tmag5170-sensor-3",
+      "name": "TI TMAG5170 sensor 3",
+      "position": [12.77, 0.04, 0],
+      "rotation": [0, 0, 0],
+      "model": "tmag5170-a1",
+      "hallRange": 50
+    },
+    {
+      "id": "ti-tmag5170-sensor-4",
+      "name": "TI TMAG5170 sensor 4",
+      "position": [37.77, 0.04, 0],
+      "rotation": [0, 0, 0],
+      "model": "tmag5170-a1",
+      "hallRange": 50
+    }
+  ],
+  "view": {
+    "plane": "xz",
+    "planeOffset": 0
+  }
+}

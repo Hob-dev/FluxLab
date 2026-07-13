@@ -233,7 +233,6 @@ Use an FEM tool such as FEMM, COMSOL, or Ansys Maxwell when those effects matter
 - `.openai/hosting.json`, `worker/`, `db/`, `drizzle/`, and `examples/d1/` largely come from the Sites starter. D1 and R2 are disabled, and no database is required by FluxLab today.
 - The whole interactive product is in one large `simulator.tsx`. If it grows, prefer extracting physics API types, scene components, project serialization, and sensor transfer models into focused modules without changing behavior.
 - The 3D scene uses metre-scale Three.js coordinates even though UI values are millimetres. The camera near plane must remain much smaller than the scene (`0.0001` currently); a larger default near plane clips the entire scene.
-- The top-right camera control is a DOM overlay backed by `SceneCameraControls` and the scene's `OrbitControls`. Its labeled faces and buttons request isometric or principal-axis views, and the camera uses a short eased transition while preserving the current orbit target and distance. Keep the control outside the WebGL canvas so pointer interaction remains reliable.
 - Full field-line recomputation is debounced by 160 ms. Preserve responsive previews when adding expensive calculations.
 
 ## Agent change checklist
@@ -260,5 +259,6 @@ Before finishing a change:
 - `5e62374` — Add datasheet magnet material models
 - `929c240` — Add interactive scene view cube
 - `ac3840f` — Fix ViewCube camera navigation
+- `c819f76` — Remove ViewCube from simulator
 
 Use concise, outcome-oriented commit subjects. Do not rewrite or squash existing history unless the user explicitly asks.

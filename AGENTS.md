@@ -23,6 +23,8 @@ The Python service is authoritative for magnetic-field values. The frontend conv
 ├── start-simulator.ps1        # Starts Python API and local web interface
 ├── app/
 │   ├── simulator.tsx          # Main client UI, scene state, 3D rendering, sensor panels
+│   ├── magnet-materials.ts    # Manufacturer magnet grades and temperature/remanence model
+│   ├── magnet-materials.test.ts # Node tests for catalog integrity and temperature math
 │   ├── sensor-models.ts       # Datasheet definitions and deterministic transfer functions
 │   ├── sensor-models.test.ts  # Node tests for Hall/TMR calculations and range handling
 │   ├── globals.css            # Complete FluxLab visual system and responsive layout
@@ -124,7 +126,7 @@ Sensors are observers and do not alter or consume the field. Adding probes there
 
 Changing these limits can make live editing noticeably slower. Measure response time before increasing them.
 
-## Frontend state and sensor models
+## Frontend state, magnet materials, and sensor models
 
 `app/simulator.tsx` contains the current product in one client component.
 
@@ -133,6 +135,16 @@ Changing these limits can make live editing noticeably slower. Measure response 
 - Selecting a sensor changes the bottom readout to that sensor. If no sensor is selected, the first sensor is used. If none exist, the readout shows dashes.
 - New probes are offset in Y so they do not initially overlap.
 - Clicking a sensor package in 3D or its scene-list entry selects it.
+
+`app/magnet-materials.ts` is the authoritative frontend catalog for magnet selection. It contains manufacturer-sourced grades for sintered NdFeB, SmCo, compression-bonded NdFeB, AlNiCo, ceramic ferrite, and rubber/flexible ferrite. Each grade records the published remanence range, normal coercivity HcB, intrinsic coercivity HcJ/Hci, reversible Br temperature coefficient, continuous working-temperature limit, reference temperature, provenance URL, and whether the values are a range or typical-only.
+
+For a manufacturer range, the remanence selector maps low to the published minimum, average to the midpoint, and high to the published maximum. Typical-only flexible-magnet grades deliberately map all three choices to the same published typical value. Values published at 23 °C are first normalized to the 20 °C baseline. Runtime remanence is then calculated as:
+
+```text
+Br(T) = Br(20 °C) × [1 + (alphaBr / 100) × (T - 20 °C)]
+```
+
+The calculated millitesla value is stored in each magnet's `remanence` field and is the polarization sent to Magpylib. This is a reversible linear temperature correction only. HcB, HcJ, and maximum working temperature are reported to the user, but they do not alter the field because FluxLab has no load-line, nonlinear material, hysteresis, or irreversible-demagnetization solver. Keep that distinction explicit when adding grades.
 
 `app/sensor-models.ts` contains the two currently qualified part models:
 
@@ -162,13 +174,13 @@ If the request or response schema changes, update the Pydantic models in `backen
 
 ## Project JSON format
 
-The current saved format is version 3 and contains:
+The current saved format is version 4 and contains:
 
 - `magnets`: array of magnet records
 - `sensors`: array of independently configured probes
 - `view`: field-plane choice and offset
 
-Each sensor stores its selected datasheet model and the TMAG5170 range setting. The importer intentionally accepts the older single `sensor` format, version-2 arrays, and maps the former generic Hall/TMR IDs to the two qualified models. Preserve backward compatibility when evolving the file format, or add an explicit migration function.
+Each magnet stores `materialId`, `gradeId`, `remanenceBand`, `temperatureC`, and the calculated `remanence`. Each sensor stores its selected datasheet model and the TMAG5170 range setting. The importer intentionally accepts older single-`sensor` files, version-2/3 arrays, and former generic Hall/TMR IDs. Magnets without material metadata are imported as `custom`, preserving their exact old remanence instead of silently assigning a grade. Preserve these migrations when evolving the file format, or add an explicit migration function.
 
 ## Running and validating
 
@@ -190,7 +202,7 @@ npm test
 Invoke-RestMethod http://127.0.0.1:8000/api/health
 ```
 
-`npm test` runs the focused Node sensor-transfer tests and the production build. The Python command covers rotated sensing offsets and field changes at displaced observers. For physics changes, also verify at least:
+`npm test` runs the focused Node magnet-material and sensor-transfer tests plus the production build. The Python command covers accepted magnet material metadata, rotated sensing offsets, and field changes at displaced observers. For physics changes, also verify at least:
 
 - one magnet gives a finite field with the expected sign on its axis;
 - two identical colocated sources give twice the field;
@@ -203,7 +215,7 @@ For UI changes, verify adding, selecting, editing, and deleting both magnets and
 
 ## Modeling boundaries
 
-The current analytical model assumes permanent magnets in air with rigid, uniform magnetization and quasi-static motion. It does not model:
+The current analytical model assumes permanent magnets in air with uniform magnetization and quasi-static motion. Grade selection and a reversible linear Br temperature correction can change the assigned rigid polarization, but the model does not calculate whether that polarization remains physically stable. It does not model:
 
 - nearby steel, ferrites, or arbitrary permeability boundaries
 - magnetic shielding
@@ -230,7 +242,7 @@ Before finishing a change:
 1. Confirm working-tree scope with `git status --short` and preserve unrelated user edits.
 2. Keep UI units and backend SI conversion consistent.
 3. Update TypeScript and Pydantic schemas together.
-4. Preserve version-1/single-sensor project import compatibility.
+4. Preserve version-1/single-sensor and version-2/3 project import compatibility.
 5. Keep sensor datasheet provenance visible.
 6. Run `npm run lint` and `npm run build`.
 7. Exercise affected API behavior and interactive controls.
@@ -243,5 +255,7 @@ Before finishing a change:
 - `83f0b88` — Support multiple independent sensor probes
 - `87e5583` — Document repository architecture and project timeline
 - `481c8f2` — Merge the GitHub repository's initial main branch before publishing local history
+- `cbaf3c3` — Implement qualified Hall/TMR datasheet sensor models
+- `5e62374` — Add datasheet magnet material models
 
 Use concise, outcome-oriented commit subjects. Do not rewrite or squash existing history unless the user explicitly asks.

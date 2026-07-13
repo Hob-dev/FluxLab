@@ -5,7 +5,9 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 ## Included in this version
 
 - Multiple cylinder and cuboid permanent magnets
-- Live position, rotation, geometry, polarity, and remanence controls
+- Live position, rotation, geometry, and polarity controls
+- Manufacturer grade selection for sintered NdFeB, SmCo, bonded NdFeB, AlNiCo, ceramic, and rubber/flexible magnets
+- Low/average/high grade remanence plus reversible temperature correction from a 20 °C baseline
 - Direct move and rotate handles in the XYZ scene
 - Combined 3D field lines and XY/XZ/YZ vector planes
 - Multiple independently movable and rotatable sensor probes with local X/Y/Z readouts
@@ -27,13 +29,14 @@ Then open `http://localhost:3000`. The script starts both the Magpylib physics s
 
 ## Model boundary
 
-The current solver models permanent magnets in air with fixed magnetization and quasi-static motion. It does not model nearby steel, magnetic shielding, nonlinear permeability, saturation, hysteresis in the magnetic circuit, eddy currents, or magnet-to-magnet demagnetization. Those cases require a finite-element solver.
+The current solver models permanent magnets in air with uniform magnetization and quasi-static motion. Material grade and temperature set that fixed polarization through the datasheet remanence and reversible temperature coefficient. Published coercivity is displayed as a reference limit, but FluxLab does not calculate a load line, irreversible demagnetization, nearby steel, magnetic shielding, nonlinear permeability, saturation, hysteresis, eddy currents, or magnetic aging. Those cases require a finite-element/material solver.
 
 The Hall and TMR outputs are deterministic system-level transfer models based on the manufacturers' published behavior. Datasheet accuracy, offset, noise, temperature drift, and timing limits are reported where applicable but are not injected as random error. They are not semiconductor or tunnel-junction device simulations.
 
 ## Main files
 
 - `app/simulator.tsx` — interactive application, 3D scene, and sensor output panels
+- `app/magnet-materials.ts` — manufacturer grade catalog and temperature/remanence calculations
 - `app/sensor-models.ts` — datasheet provenance, package geometry, and transfer calculations
 - `backend/main.py` — Magpylib API, vector sampling, and field-line tracing
 - `backend/requirements.txt` — Python dependencies

@@ -6,6 +6,25 @@ from backend.main import Magnet, Sensor, SimulationRequest, simulate
 
 
 class SensorSamplingTests(TestCase):
+    def test_magnet_material_metadata_is_accepted_with_computed_remanence(self):
+        magnet = Magnet(
+            id="magnet",
+            name="N35 magnet",
+            shape="cylinder",
+            position=[0, 0, 0],
+            rotation=[0, 0, 0],
+            dimensions=[5, 3],
+            remanence=1195,
+            materialId="ndfeb-sintered",
+            gradeId="N35",
+            remanenceBand="average",
+            temperatureC=20,
+        )
+
+        self.assertEqual(magnet.materialId, "ndfeb-sintered")
+        self.assertEqual(magnet.gradeId, "N35")
+        self.assertEqual(magnet.remanence, 1195)
+
     def test_rotated_sensing_offset_changes_world_observer(self):
         request = SimulationRequest(
             magnets=[],

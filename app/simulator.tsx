@@ -12,6 +12,18 @@ import {
   SENSOR_MODELS,
   SensorModelId,
 } from "./sensor-models";
+import {
+  DEFAULT_MATERIAL_SETTINGS,
+  getGrade,
+  getMaterial,
+  MAGNET_MATERIALS,
+  MagnetMaterialId,
+  materialRemanence,
+  MaterialSettings,
+  normalizeMaterialSettings,
+  remanenceAt20C,
+  RemanenceBand,
+} from "./magnet-materials";
 
 type Vec3 = [number, number, number];
 type Shape = "cylinder" | "cuboid";
@@ -24,6 +36,10 @@ type Magnet = {
   rotation: Vec3;
   dimensions: number[];
   remanence: number;
+  materialId: MagnetMaterialId;
+  gradeId: string;
+  remanenceBand: RemanenceBand;
+  temperatureC: number;
   polarity: 1 | -1;
   visible: boolean;
 };
@@ -38,6 +54,7 @@ type Simulation = {
 };
 
 const API = "http://127.0.0.1:8000";
+const defaultRemanence = materialRemanence(DEFAULT_MATERIAL_SETTINGS);
 
 const initialMagnets: Magnet[] = [
   {
@@ -47,7 +64,8 @@ const initialMagnets: Magnet[] = [
     position: [-4, 0, 0],
     rotation: [0, 90, 0],
     dimensions: [5, 3],
-    remanence: 1200,
+    remanence: defaultRemanence,
+    ...DEFAULT_MATERIAL_SETTINGS,
     polarity: 1,
     visible: true,
   },
@@ -58,7 +76,8 @@ const initialMagnets: Magnet[] = [
     position: [4, 0, 0],
     rotation: [0, -90, 0],
     dimensions: [5, 3],
-    remanence: 1200,
+    remanence: defaultRemanence,
+    ...DEFAULT_MATERIAL_SETTINGS,
     polarity: 1,
     visible: true,
   },
@@ -70,6 +89,9 @@ const initialSensors: Sensor[] = [
 
 const round = (value: number, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) : "—";
 const magnitude = (v: Vec3) => Math.hypot(v[0], v[1], v[2]);
+const rangeLabel = (range: [number, number], unit: string) => range[0] === range[1]
+  ? `${round(range[0], 1)} ${unit}`
+  : `${round(range[0], 1)}–${round(range[1], 1)} ${unit}`;
 
 function PoleMagnet({ magnet, selected, onSelect, onTransform, transformMode }: {
   magnet: Magnet;
@@ -302,6 +324,8 @@ export default function Simulator() {
   const selectedSensor = sensors.find((item) => item.id === selectedId) ?? null;
   const activeSensor = selectedSensor ?? sensors[0] ?? null;
   const sensorModel = SENSOR_MODELS[activeSensor?.model ?? "tmag5170-a1"];
+  const selectedMaterial = selected ? getMaterial(selected.materialId) : null;
+  const selectedGrade = selected ? getGrade(selected.materialId, selected.gradeId) : null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -338,6 +362,15 @@ export default function Simulator() {
   }, [magnets, sensors, plane, planeOffset, showLines]);
 
   const updateMagnet = (id: string, patch: Partial<Magnet>) => setMagnets((items) => items.map((m) => m.id === id ? { ...m, ...patch } : m));
+  const updateMagnetMaterial = (id: string, patch: Partial<MaterialSettings>) => setMagnets((items) => items.map((magnet) => {
+    if (magnet.id !== id) return magnet;
+    const settings = normalizeMaterialSettings({ ...magnet, ...patch });
+    return {
+      ...magnet,
+      ...settings,
+      remanence: Number(materialRemanence(settings, magnet.remanence).toFixed(3)),
+    };
+  }));
   const updateSensor = (id: string, patch: Partial<Sensor>) => setSensors((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item));
   const addSensor = () => {
     const id = `sensor-${Date.now()}`;
@@ -362,7 +395,8 @@ export default function Simulator() {
       position: [0, 0, 3],
       rotation: [0, 0, 0],
       dimensions: shape === "cylinder" ? [5, 3] : [5, 4, 3],
-      remanence: 1200,
+      remanence: defaultRemanence,
+      ...DEFAULT_MATERIAL_SETTINGS,
       polarity: 1,
       visible: true,
     };
@@ -372,14 +406,14 @@ export default function Simulator() {
 
   const duplicate = () => {
     if (!selected) return;
-    const id = `magnet-${Date.now()}`;
+    const id = `magnet-${crypto.randomUUID()}`;
     const copy = { ...selected, id, name: `${selected.name} copy`, position: selected.position.map((v, i) => v + (i === 0 ? 2 : 0)) as Vec3 };
     setMagnets((items) => [...items, copy]);
     setSelectedId(id);
   };
 
   const exportProject = () => {
-    const blob = new Blob([JSON.stringify({ version: 3, magnets, sensors, view: { plane, planeOffset } }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ version: 4, magnets, sensors, view: { plane, planeOffset } }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -399,7 +433,22 @@ export default function Simulator() {
         : project.sensor && project.sensorEnabled !== false
           ? [{ id: "sensor-1", name: "Sensor probe 1", ...project.sensor }]
           : [];
-      setMagnets(project.magnets);
+      setMagnets(project.magnets.map((magnet: Partial<Magnet>) => {
+        const settings = normalizeMaterialSettings(magnet);
+        const legacyRemanence = Number.isFinite(magnet.remanence) ? Number(magnet.remanence) : 1200;
+        return {
+          id: magnet.id ?? `magnet-${Date.now()}`,
+          name: magnet.name ?? "Magnet",
+          shape: magnet.shape === "cuboid" ? "cuboid" : "cylinder",
+          position: magnet.position ?? [0, 0, 0],
+          rotation: magnet.rotation ?? [0, 0, 0],
+          dimensions: magnet.dimensions ?? (magnet.shape === "cuboid" ? [5, 4, 3] : [5, 3]),
+          polarity: magnet.polarity === -1 ? -1 : 1,
+          visible: magnet.visible !== false,
+          ...settings,
+          remanence: Number(materialRemanence(settings, legacyRemanence).toFixed(3)),
+        };
+      }));
       setSensors(importedSensors.map((sensor: Partial<Sensor> & { id?: string; name?: string }) => ({
         id: sensor.id ?? `sensor-${Date.now()}`,
         name: sensor.name ?? "Sensor probe",
@@ -441,7 +490,7 @@ export default function Simulator() {
             {magnets.map((magnet) => (
               <button key={magnet.id} className={`object-card ${selectedId === magnet.id ? "selected" : ""}`} onClick={() => setSelectedId(magnet.id)}>
                 <span className="object-icon">{magnet.shape === "cylinder" ? "●" : "◆"}</span>
-                <span><div className="object-name">{magnet.name}</div><div className="object-meta">{magnet.shape} · {magnet.remanence} mT</div></span>
+                <span><div className="object-name">{magnet.name}</div><div className="object-meta">{getMaterial(magnet.materialId)?.shortLabel ?? "Custom"}{magnet.gradeId === "custom" ? "" : ` / ${magnet.gradeId}`} · {round(magnet.remanence, 1)} mT</div></span>
                 <span className="visible-dot" style={{ opacity: magnet.visible ? 1 : .18 }} />
               </button>
             ))}
@@ -478,7 +527,7 @@ export default function Simulator() {
 
           <section className="side-section">
             <div className="section-title" style={{ marginBottom: 8 }}>Model boundary</div>
-            <p className="hint">Permanent magnets in air, quasi-static motion, and ideal rigid magnetization. Steel, shielding, saturation, and demagnetization require an FEM solver.</p>
+            <p className="hint">Permanent magnets in air with grade-based, temperature-adjusted remanence. Coercivity is reported as a limit; steel, shielding, saturation, irreversible demagnetization, and thermal aging still require an FEM/material solver.</p>
           </section>
         </aside>
 
@@ -562,6 +611,49 @@ export default function Simulator() {
                 </div>
               </section>
               <section className="side-section">
+                <div className="section-title" style={{ marginBottom: 9 }}>Magnetic material</div>
+                <div className="field">
+                  <label>Material family</label>
+                  <select aria-label="Magnet material" value={selected.materialId} onChange={(e) => updateMagnetMaterial(selected.id, { materialId: e.target.value as MagnetMaterialId })}>
+                    {MAGNET_MATERIALS.map((material) => <option key={material.id} value={material.id}>{material.label}</option>)}
+                    <option value="custom">Custom / legacy remanence</option>
+                  </select>
+                </div>
+                {selectedMaterial && selectedGrade ? (
+                  <>
+                    <div className="field-row material-fields">
+                      <div className="field" style={{ gridColumn: "span 2" }}><label>Grade</label><select aria-label="Magnet grade" value={selected.gradeId} onChange={(e) => updateMagnetMaterial(selected.id, { gradeId: e.target.value })}>{selectedMaterial.grades.map((grade) => <option key={grade.id} value={grade.id}>{grade.label}</option>)}</select></div>
+                      <div className="field"><label>Remanence</label><select aria-label="Remanence band" value={selected.remanenceBand} onChange={(e) => updateMagnetMaterial(selected.id, { remanenceBand: e.target.value as RemanenceBand })}><option value="low">Low</option><option value="average">Average</option><option value="high">High</option></select></div>
+                    </div>
+                    <div className="field">
+                      <label>Magnet temperature</label>
+                      <div className="field-unit"><input aria-label="Magnet temperature" type="number" step="5" value={selected.temperatureC} onChange={(e) => updateMagnetMaterial(selected.id, { temperatureC: Number(e.target.value) })} /><span>°C</span></div>
+                    </div>
+                    <div className="material-summary">
+                      <div className="material-remanence"><span>Simulated remanence</span><strong>{round(selected.remanence, 3)} mT</strong><small>at {round(selected.temperatureC, 1)} °C</small></div>
+                      <div className="mechanical-grid">
+                        <span>Br at 20 °C</span><b>{round(remanenceAt20C(selectedGrade, selected.remanenceBand), 1)} mT</b>
+                        <span>Published Br</span><b>{rangeLabel(selectedGrade.remanenceMt, "mT")}</b>
+                        <span>Temp. coeff.</span><b>{selectedGrade.temperatureCoefficientPctPerC}%/°C</b>
+                        <span>Coercivity HcB</span><b>{rangeLabel(selectedGrade.coercivityKaM, "kA/m")}</b>
+                        <span>Intrinsic HcJ</span><b>{rangeLabel(selectedGrade.intrinsicCoercivityKaM, "kA/m")}</b>
+                        <span>Max working</span><b>{selectedGrade.maxOperatingTemperatureC} °C</b>
+                      </div>
+                    </div>
+                    {selected.temperatureC > selectedGrade.maxOperatingTemperatureC && <div className="material-warning">Temperature exceeds the manufacturer’s continuous working limit. The displayed linear Br estimate is outside the supported operating envelope.</div>}
+                    {selectedGrade.dataKind === "typical" && <p className="hint">This datasheet publishes typical values only, so low, average, and high all use the same value. The 23 °C source value is normalized to 20 °C.</p>}
+                    <p className="hint">The reversible Br coefficient updates Magpylib’s polarization. HcB and HcJ are reference limits only; this solver does not calculate an operating point or irreversible demagnetization.</p>
+                    <a className="datasheet-link" href={selectedGrade.sourceUrl} target="_blank" rel="noreferrer">Open {selectedGrade.sourceName} ↗</a>
+                    {selectedGrade.temperatureSourceUrl && <div style={{ marginTop: 5 }}><a className="datasheet-link" href={selectedGrade.temperatureSourceUrl} target="_blank" rel="noreferrer">Open {selectedGrade.temperatureSourceName} ↗</a></div>}
+                  </>
+                ) : (
+                  <>
+                    <div className="range-row"><div className="range-head"><span>Measured remanence</span><strong>{selected.remanence} mT</strong></div><input type="range" min="0" max="2000" step="5" value={selected.remanence} onChange={(e) => updateMagnet(selected.id, { remanence: Number(e.target.value) })} /></div>
+                    <p className="hint">Custom mode preserves old project files and measured values. It has no automatic grade or temperature correction.</p>
+                  </>
+                )}
+              </section>
+              <section className="side-section">
                 <TripleInput label="Position" value={selected.position} unit="mm" onChange={(position) => updateMagnet(selected.id, { position })} />
                 <TripleInput label="Rotation" value={selected.rotation} unit="°" onChange={(rotation) => updateMagnet(selected.id, { rotation })} />
               </section>
@@ -570,7 +662,6 @@ export default function Simulator() {
                 <div className="field-row">
                   {selected.shape === "cylinder" ? ["Diameter", "Height"].map((label, i) => <div className="field" key={label}><label>{label}</label><div className="field-unit"><input type="number" min=".1" step=".5" value={selected.dimensions[i]} onChange={(e) => { const dimensions = [...selected.dimensions]; dimensions[i] = Number(e.target.value); updateMagnet(selected.id, { dimensions }); }} /><span>mm</span></div></div>) : ["X", "Y", "Z"].map((label, i) => <div className="field" key={label}><label>{label}</label><div className="field-unit"><input type="number" min=".1" step=".5" value={selected.dimensions[i]} onChange={(e) => { const dimensions = [...selected.dimensions]; dimensions[i] = Number(e.target.value); updateMagnet(selected.id, { dimensions }); }} /><span>mm</span></div></div>)}
                 </div>
-                <div className="range-row"><div className="range-head"><span>Remanence</span><strong>{selected.remanence} mT</strong></div><input type="range" min="100" max="1500" step="10" value={selected.remanence} onChange={(e) => updateMagnet(selected.id, { remanence: Number(e.target.value) })} /></div>
                 <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}><input type="checkbox" checked={selected.visible} onChange={(e) => updateMagnet(selected.id, { visible: e.target.checked })} /><span className="object-name">Visible and active</span></label>
                 <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => { setMagnets((items) => items.filter((m) => m.id !== selected.id)); setSelectedId(""); }}>Delete magnet</button>
               </section>

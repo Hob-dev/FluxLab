@@ -19,6 +19,10 @@ class Magnet(BaseModel):
     rotation: list[float] = Field(min_length=3, max_length=3)
     dimensions: list[float]
     remanence: float = 1200.0
+    materialId: str = "custom"
+    gradeId: str = "custom"
+    remanenceBand: Literal["low", "average", "high"] = "average"
+    temperatureC: float = 20.0
     polarity: int = 1
     visible: bool = True
 

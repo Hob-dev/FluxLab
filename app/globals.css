@@ -111,6 +111,13 @@ button { cursor: pointer; }
 .range-row { margin: 10px 0; }
 .range-head { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-bottom: 4px; }
 .range-row input { width: 100%; accent-color: var(--green); }
+.material-fields { margin-top: 9px; }
+.material-summary { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #f7f6f1; }
+.material-remanence { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 2px 8px; margin-bottom: 9px; padding-bottom: 9px; border-bottom: 1px solid var(--line); }
+.material-remanence span { color: var(--muted); font-size: 10px; }
+.material-remanence strong { font: 500 16px var(--font-geist-mono); letter-spacing: -.035em; }
+.material-remanence small { grid-column: 1 / -1; color: var(--muted); font-size: 9px; text-align: right; }
+.material-warning { margin-top: 8px; padding: 8px; border: 1px solid #e5b1aa; border-radius: 7px; background: #fff0ed; color: #8b352d; font-size: 10px; line-height: 1.4; }
 .hint { font-size: 11px; line-height: 1.45; color: var(--muted); }
 .datasheet-link { color: var(--green-dark); font-size: 11px; text-decoration: underline; text-underline-offset: 2px; }
 .mechanical-grid { display: grid; grid-template-columns: 82px 1fr; gap: 6px 8px; font-size: 10px; }

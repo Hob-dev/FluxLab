@@ -9,6 +9,7 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 - Manufacturer grade selection for sintered NdFeB, SmCo, bonded NdFeB, AlNiCo, ceramic, and rubber/flexible magnets
 - Low/average/high grade remanence plus reversible temperature correction from a 20 °C baseline
 - Direct move and rotate handles in the XYZ scene
+- Interactive ViewCube for face, edge, and corner camera views
 - Combined 3D field lines and XY/XZ/YZ vector planes
 - Multiple independently movable and rotatable sensor probes with local X/Y/Z readouts
 - TI TMAG5170 A1 signed 12-bit Hall model with selectable ±25/±50/±100 mT range

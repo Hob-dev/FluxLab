@@ -185,8 +185,8 @@ function SensorModel({ sensor, selected, onSelect }: { sensor: Sensor; selected:
   const leadLength = Math.max(0.0002, (definition.leadSpanMm * scale - body[leadAxisIndex]) / 2);
   const leadSize: Vec3 = definition.leadAxis === "x" ? [leadLength, 0.00024, 0.00012] : [0.00024, leadLength, 0.00012];
   return (
-    <group position={sensor.position.map((v) => v * scale) as Vec3} rotation={rotation} onClick={(event) => { event.stopPropagation(); onSelect(); }}>
-      <mesh>
+    <group position={sensor.position.map((v) => v * scale) as Vec3} rotation={rotation}>
+      <mesh onClick={(event) => { event.stopPropagation(); onSelect(); }}>
         <boxGeometry args={body} />
         <meshStandardMaterial color={selected ? "#167a5a" : "#212d29"} roughness={0.65} />
       </mesh>

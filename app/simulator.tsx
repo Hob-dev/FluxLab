@@ -1,7 +1,7 @@
 "use client";
 
 import { Canvas } from "@react-three/fiber";
-import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei";
+import { GizmoHelper, GizmoViewcube, Grid, Line, OrbitControls, TransformControls } from "@react-three/drei";
 import * as THREE from "three";
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -235,6 +235,15 @@ function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onM
         <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={0.78} />
       ))}
       <OrbitControls makeDefault enableDamping dampingFactor={0.08} />
+      <GizmoHelper alignment="top-right" margin={[64, 64]}>
+        <GizmoViewcube
+          color="#fbfaf6"
+          hoverColor="#b7d9cb"
+          textColor="#12211c"
+          strokeColor="#9ca69f"
+          font="600 17px Inter, Arial, sans-serif"
+        />
+      </GizmoHelper>
     </Canvas>
   );
 }

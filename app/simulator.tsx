@@ -20,11 +20,10 @@ type Magnet = {
   visible: boolean;
 };
 
-type Sensor = { position: Vec3; rotation: Vec3; model: string };
+type Sensor = { id: string; name: string; position: Vec3; rotation: Vec3; model: string };
 type PlaneData = { points: Vec3[]; vectors: Vec3[]; magnitudes: number[] };
 type Simulation = {
-  sensor_field: Vec3;
-  sensor_field_global: Vec3;
+  sensor_fields: Record<string, { local: Vec3; global: Vec3 }>;
   plane: PlaneData;
   lines: Vec3[][];
   engine: string;
@@ -86,6 +85,10 @@ const initialMagnets: Magnet[] = [
     polarity: 1,
     visible: true,
   },
+];
+
+const initialSensors: Sensor[] = [
+  { id: "sensor-1", name: "Sensor probe 1", position: [0, 0, -4], rotation: [0, 0, 0], model: "tmag5170-a1" },
 ];
 
 const round = (value: number, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) : "—";
@@ -156,14 +159,14 @@ function PoleMagnet({ magnet, selected, onSelect, onTransform, transformMode }: 
   );
 }
 
-function SensorModel({ sensor }: { sensor: Sensor }) {
+function SensorModel({ sensor, selected, onSelect }: { sensor: Sensor; selected: boolean; onSelect: () => void }) {
   const scale = 0.001;
   const rotation = sensor.rotation.map((v) => THREE.MathUtils.degToRad(v)) as Vec3;
   return (
-    <group position={sensor.position.map((v) => v * scale) as Vec3} rotation={rotation}>
+    <group position={sensor.position.map((v) => v * scale) as Vec3} rotation={rotation} onClick={(event) => { event.stopPropagation(); onSelect(); }}>
       <mesh>
         <boxGeometry args={[0.0032, 0.0032, 0.0007]} />
-        <meshStandardMaterial color="#212d29" roughness={0.65} />
+        <meshStandardMaterial color={selected ? "#167a5a" : "#212d29"} roughness={0.65} />
       </mesh>
       <primitive object={new THREE.ArrowHelper(new THREE.Vector3(1,0,0), new THREE.Vector3(), .004, 0xdb5f52, .001, .0006)} />
       <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(), .004, 0x167a5a, .001, .0006)} />
@@ -183,10 +186,9 @@ function FieldArrow({ point, vector, max }: { point: Vec3; vector: Vec3; max: nu
   return <primitive object={object} />;
 }
 
-function MagneticScene({ magnets, sensor, sensorEnabled, simulation, selectedId, onSelect, onMove, onRotate, transformMode, showArrows, showLines }: {
+function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onMove, onRotate, transformMode, showArrows, showLines }: {
   magnets: Magnet[];
-  sensor: Sensor;
-  sensorEnabled: boolean;
+  sensors: Sensor[];
   simulation: Simulation | null;
   selectedId: string;
   onSelect: (id: string) => void;
@@ -207,7 +209,7 @@ function MagneticScene({ magnets, sensor, sensorEnabled, simulation, selectedId,
       {magnets.map((magnet) => (
         <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMove(magnet.id, position); if (transformMode === "rotate") onRotate(magnet.id, rotation); }} transformMode={transformMode} />
       ))}
-      {sensorEnabled && <SensorModel sensor={sensor} />}
+      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} onSelect={() => onSelect(sensor.id)} />)}
       {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
       {showLines && simulation?.lines.map((points, i) => points.length > 1 && (
         <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={0.78} />
@@ -238,8 +240,7 @@ function TripleInput({ label, value, unit, onChange }: { label: string; value: V
 
 export default function Simulator() {
   const [magnets, setMagnets] = useState<Magnet[]>(initialMagnets);
-  const [sensor, setSensor] = useState<Sensor>({ position: [0, 0, -4], rotation: [0, 0, 0], model: "tmag5170-a1" });
-  const [sensorEnabled, setSensorEnabled] = useState(true);
+  const [sensors, setSensors] = useState<Sensor[]>(initialSensors);
   const [selectedId, setSelectedId] = useState("magnet-1");
   const [plane, setPlane] = useState<"xy" | "xz" | "yz">("xy");
   const [planeOffset, setPlaneOffset] = useState(0);
@@ -252,7 +253,9 @@ export default function Simulator() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   const selected = magnets.find((m) => m.id === selectedId) ?? null;
-  const sensorModel = SENSOR_MODELS[sensor.model as keyof typeof SENSOR_MODELS];
+  const selectedSensor = sensors.find((item) => item.id === selectedId) ?? null;
+  const activeSensor = selectedSensor ?? sensors[0] ?? null;
+  const sensorModel = SENSOR_MODELS[(activeSensor?.model ?? "tmag5170-a1") as keyof typeof SENSOR_MODELS];
 
   useEffect(() => {
     const controller = new AbortController();
@@ -263,7 +266,7 @@ export default function Simulator() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
-          body: JSON.stringify({ magnets, sensor, plane, plane_offset: planeOffset, span: 28, resolution: 13, field_lines: showLines }),
+          body: JSON.stringify({ magnets, sensors, plane, plane_offset: planeOffset, span: 28, resolution: 13, field_lines: showLines }),
         });
         if (!response.ok) throw new Error(`Physics service returned ${response.status}`);
         setSimulation(await response.json());
@@ -275,9 +278,23 @@ export default function Simulator() {
       }
     }, 160);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [magnets, sensor, plane, planeOffset, showLines]);
+  }, [magnets, sensors, plane, planeOffset, showLines]);
 
   const updateMagnet = (id: string, patch: Partial<Magnet>) => setMagnets((items) => items.map((m) => m.id === id ? { ...m, ...patch } : m));
+  const updateSensor = (id: string, patch: Partial<Sensor>) => setSensors((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item));
+  const addSensor = () => {
+    const id = `sensor-${Date.now()}`;
+    const index = sensors.length + 1;
+    const next: Sensor = {
+      id,
+      name: `Sensor probe ${index}`,
+      position: [0, Math.min(8, (index - 1) * 3), -4],
+      rotation: [0, 0, 0],
+      model: "tmag5170-a1",
+    };
+    setSensors((items) => [...items, next]);
+    setSelectedId(id);
+  };
   const addMagnet = (shape: Shape) => {
     const id = `magnet-${Date.now()}`;
     const next: Magnet = {
@@ -304,7 +321,7 @@ export default function Simulator() {
   };
 
   const exportProject = () => {
-    const blob = new Blob([JSON.stringify({ version: 1, magnets, sensor, sensorEnabled, view: { plane, planeOffset } }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ version: 2, magnets, sensors, view: { plane, planeOffset } }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -318,10 +335,14 @@ export default function Simulator() {
     if (!file) return;
     try {
       const project = JSON.parse(await file.text());
-      if (!Array.isArray(project.magnets) || !project.sensor) throw new Error();
+      if (!Array.isArray(project.magnets)) throw new Error();
+      const importedSensors = Array.isArray(project.sensors)
+        ? project.sensors
+        : project.sensor && project.sensorEnabled !== false
+          ? [{ id: "sensor-1", name: "Sensor probe 1", ...project.sensor }]
+          : [];
       setMagnets(project.magnets);
-      setSensor(project.sensor);
-      setSensorEnabled(project.sensorEnabled ?? true);
+      setSensors(importedSensors);
       setPlane(project.view?.plane ?? "xy");
       setPlaneOffset(project.view?.planeOffset ?? 0);
       setSelectedId(project.magnets[0]?.id ?? "");
@@ -329,30 +350,30 @@ export default function Simulator() {
     event.target.value = "";
   };
 
-  const b = simulation?.sensor_field ?? [0, 0, 0];
+  const b = activeSensor ? simulation?.sensor_fields[activeSensor.id]?.local ?? [0, 0, 0] : [0, 0, 0];
   const bMag = magnitude(b as Vec3);
   const angle = (Math.atan2(b[1], b[0]) * 180 / Math.PI + 360) % 360;
   let outputValue = round(angle, 2);
   let outputUnit = "degrees";
   let outputLabel = "XY field angle";
-  if (sensor.model === "tmag5170-a1") {
+  if (activeSensor?.model === "tmag5170-a1") {
     const range = 100;
     const code = Math.round(Math.max(0, Math.min(4095, (b[0] / range + 1) * 2047.5)));
     outputValue = String(code);
     outputUnit = "ADC counts (X)";
     outputLabel = Math.abs(b[0]) > range ? "Range exceeded" : "12-bit conversion";
-  } else if (sensor.model === "generic-hall") {
+  } else if (activeSensor?.model === "generic-hall") {
     outputValue = round(Math.max(.05, Math.min(3.25, 1.65 + b[0] * .03)), 3);
     outputUnit = "V on X";
     outputLabel = "Analog Hall output";
-  } else if (sensor.model === "generic-tmr") {
+  } else if (activeSensor?.model === "generic-tmr") {
     outputValue = round(Math.max(-1, Math.min(1, b[0] / 50)) * 100, 2);
     outputUnit = "mV/V bridge";
     outputLabel = "Idealized TMR bridge";
-  } else if (sensor.model === "tad2141" && (bMag < 20 || bMag > 80)) {
+  } else if (activeSensor?.model === "tad2141" && (bMag < 20 || bMag > 80)) {
     outputLabel = "Outside 20–80 mT normal range";
   }
-  if (!sensorEnabled) {
+  if (!activeSensor) {
     outputValue = "—";
     outputUnit = "";
     outputLabel = "No sensor probe";
@@ -374,7 +395,7 @@ export default function Simulator() {
       <div className="workspace">
         <aside className="sidebar left">
           <section className="side-section">
-            <div className="section-head"><span className="section-title">Scene objects</span><span className="hint">{magnets.length + (sensorEnabled ? 1 : 0)}</span></div>
+            <div className="section-head"><span className="section-title">Scene objects</span><span className="hint">{magnets.length + sensors.length}</span></div>
             {magnets.map((magnet) => (
               <button key={magnet.id} className={`object-card ${selectedId === magnet.id ? "selected" : ""}`} onClick={() => setSelectedId(magnet.id)}>
                 <span className="object-icon">{magnet.shape === "cylinder" ? "●" : "◆"}</span>
@@ -382,15 +403,18 @@ export default function Simulator() {
                 <span className="visible-dot" style={{ opacity: magnet.visible ? 1 : .18 }} />
               </button>
             ))}
-            {sensorEnabled && <button className={`object-card ${selectedId === "sensor" ? "selected" : ""}`} onClick={() => setSelectedId("sensor")}>
-              <span className="object-icon">⊹</span>
-              <span><div className="object-name">Sensor probe</div><div className="object-meta">{sensorModel.technology}</div></span>
-              <span className="visible-dot" />
-            </button>}
-            <div className="add-row" style={{ marginTop: 9, gridTemplateColumns: sensorEnabled ? "1fr 1fr" : "1fr 1fr 1fr" }}>
+            {sensors.map((item) => {
+              const model = SENSOR_MODELS[item.model as keyof typeof SENSOR_MODELS];
+              return <button key={item.id} className={`object-card ${selectedId === item.id ? "selected" : ""}`} onClick={() => setSelectedId(item.id)}>
+                <span className="object-icon">⊹</span>
+                <span><div className="object-name">{item.name}</div><div className="object-meta">{model.technology}</div></span>
+                <span className="visible-dot" />
+              </button>;
+            })}
+            <div className="add-row" style={{ marginTop: 9, gridTemplateColumns: "1fr 1fr 1fr" }}>
               <button className="secondary-btn" onClick={() => addMagnet("cylinder")}>+ Cylinder</button>
               <button className="secondary-btn" onClick={() => addMagnet("cuboid")}>+ Cuboid</button>
-              {!sensorEnabled && <button className="secondary-btn" onClick={() => { setSensorEnabled(true); setSelectedId("sensor"); }}>+ Sensor</button>}
+              <button className="secondary-btn" onClick={addSensor}>+ Sensor</button>
             </div>
           </section>
 
@@ -419,7 +443,7 @@ export default function Simulator() {
         <section className="center">
           <div className="viewport">
             <div className="canvas-wrap">
-              <MagneticScene magnets={magnets} sensor={sensor} sensorEnabled={sensorEnabled} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMove={(id, position) => updateMagnet(id, { position })} onRotate={(id, rotation) => updateMagnet(id, { rotation })} transformMode={transformMode} showArrows={showArrows} showLines={showLines} />
+              <MagneticScene magnets={magnets} sensors={sensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMove={(id, position) => updateMagnet(id, { position })} onRotate={(id, rotation) => updateMagnet(id, { rotation })} transformMode={transformMode} showArrows={showArrows} showLines={showLines} />
             </div>
             <div className="view-toolbar">
               <button className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
@@ -437,15 +461,15 @@ export default function Simulator() {
             <div className="readout-panel">
               <div className="section-head"><span className="section-title">Field at sensor · local axes</span><span className="hint">mT</span></div>
               <div className="readouts">
-                {(["Bx", "By", "Bz"] as const).map((label, i) => <div className="readout" key={label}><div className="readout-label">{label}</div><div className="readout-value">{sensorEnabled ? round(b[i], 3) : "—"}</div></div>)}
-                <div className="readout"><div className="readout-label">|B|</div><div className="readout-value">{sensorEnabled ? round(bMag, 3) : "—"}</div></div>
+                {(["Bx", "By", "Bz"] as const).map((label, i) => <div className="readout" key={label}><div className="readout-label">{label}</div><div className="readout-value">{activeSensor ? round(b[i], 3) : "—"}</div></div>)}
+                <div className="readout"><div className="readout-label">|B|</div><div className="readout-value">{activeSensor ? round(bMag, 3) : "—"}</div></div>
               </div>
             </div>
             <div className="sensor-output">
-              <div className="section-head"><span className="section-title">{outputLabel}</span><span className="hint">{sensorEnabled ? sensorModel.name : "Add a sensor to measure"}</span></div>
+              <div className="section-head"><span className="section-title">{outputLabel}</span><span className="hint">{activeSensor ? `${activeSensor.name} · ${sensorModel.name}` : "Add a sensor to measure"}</span></div>
               <div className="output-main"><strong>{outputValue}</strong><span>{outputUnit}</span></div>
-              <div className="xy-track" aria-label={sensorEnabled ? `XY field angle ${round(angle, 2)} degrees` : "No sensor probe"}>
-                <div className="xy-vector" style={{ width: sensorEnabled ? `${Math.min(47, bMag / Math.max(1, sensorModel.range) * 47)}%` : "0%", transform: `rotate(${-angle}deg)` }} />
+              <div className="xy-track" aria-label={activeSensor ? `XY field angle ${round(angle, 2)} degrees` : "No sensor probe"}>
+                <div className="xy-vector" style={{ width: activeSensor ? `${Math.min(47, bMag / Math.max(1, sensorModel.range) * 47)}%` : "0%", transform: `rotate(${-angle}deg)` }} />
               </div>
             </div>
           </div>
@@ -476,30 +500,31 @@ export default function Simulator() {
                 <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => { setMagnets((items) => items.filter((m) => m.id !== selected.id)); setSelectedId(""); }}>Delete magnet</button>
               </section>
             </>
-          ) : selectedId === "sensor" && sensorEnabled ? (
+          ) : selectedSensor ? (
             <>
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 10 }}>Sensor model</div>
-                <div className="field"><label>Part or abstraction</label><select value={sensor.model} onChange={(e) => setSensor({ ...sensor, model: e.target.value })}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
+                <div className="field" style={{ marginBottom: 9 }}><label>Name</label><input value={selectedSensor.name} onChange={(e) => updateSensor(selectedSensor.id, { name: e.target.value })} /></div>
+                <div className="field"><label>Part or abstraction</label><select value={selectedSensor.model} onChange={(e) => updateSensor(selectedSensor.id, { model: e.target.value })}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
                 <div style={{ marginTop: 10 }}><div className="object-name">{sensorModel.technology}</div><div className="object-meta" style={{ marginTop: 4 }}>{sensorModel.detail}</div></div>
                 {"source" in sensorModel && <div style={{ marginTop: 8 }}><a className="datasheet-link" href={sensorModel.source} target="_blank" rel="noreferrer">Open source datasheet ↗</a></div>}
               </section>
               <section className="side-section">
-                <TripleInput label="Sensor position" value={sensor.position} unit="mm" onChange={(position) => setSensor({ ...sensor, position })} />
-                <TripleInput label="Sensor rotation" value={sensor.rotation} unit="°" onChange={(rotation) => setSensor({ ...sensor, rotation })} />
+                <TripleInput label="Sensor position" value={selectedSensor.position} unit="mm" onChange={(position) => updateSensor(selectedSensor.id, { position })} />
+                <TripleInput label="Sensor rotation" value={selectedSensor.rotation} unit="°" onChange={(rotation) => updateSensor(selectedSensor.id, { rotation })} />
               </section>
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Interpretation</div>
                 <p className="hint">The sensor reads the combined field in its local X/Y/Z frame. Rotation changes which portion of the global field each sensitive axis measures.</p>
-                {sensor.model === "tad2141" && <p className="hint">The displayed angle is an ideal atan2 result. The part-level ±0.2° lifetime specification is not injected as random error.</p>}
-                <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 10 }} onClick={() => { setSensorEnabled(false); setSelectedId(""); }}>Delete sensor</button>
+                {selectedSensor.model === "tad2141" && <p className="hint">The displayed angle is an ideal atan2 result. The part-level ±0.2° lifetime specification is not injected as random error.</p>}
+                <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 10 }} onClick={() => { setSensors((items) => items.filter((item) => item.id !== selectedSensor.id)); setSelectedId(""); }}>Delete sensor</button>
               </section>
             </>
           ) : (
             <section className="side-section">
               <div className="section-title" style={{ marginBottom: 8 }}>Inspector</div>
               <p className="hint">Select a magnet or sensor probe from the scene list to edit it.</p>
-              {!sensorEnabled && <button className="primary-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => { setSensorEnabled(true); setSelectedId("sensor"); }}>+ Add sensor probe</button>}
+              <button className="primary-btn" style={{ width: "100%", marginTop: 8 }} onClick={addSensor}>+ Add sensor probe</button>
             </section>
           )}
         </aside>

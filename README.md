@@ -8,7 +8,7 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 - Live position, rotation, geometry, polarity, and remanence controls
 - Direct move and rotate handles in the XYZ scene
 - Combined 3D field lines and XY/XZ/YZ vector planes
-- Movable and rotatable sensor probe with local X/Y/Z readout
+- Multiple independently movable and rotatable sensor probes with local X/Y/Z readouts
 - TI TMAG5170 A1 Hall model, TDK TAD2141 TMR angle model, and two generic models
 - Save and open FluxLab project JSON files
 

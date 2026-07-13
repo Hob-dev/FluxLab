@@ -67,3 +67,38 @@ class SensorSamplingTests(TestCase):
 
         self.assertFalse(np.allclose(fields["center"]["global"], fields["offset"]["global"]))
         np.testing.assert_allclose(fields["offset"]["sample_position"], [1, 0, 4])
+
+    def test_multi_site_sensor_samples_each_die_and_returns_package_average(self):
+        magnet = Magnet(
+            id="magnet",
+            name="magnet",
+            shape="cuboid",
+            position=[0, 0, 0],
+            rotation=[0, 0, 0],
+            dimensions=[3, 3, 2],
+            remanence=1000,
+        )
+        request = SimulationRequest(
+            magnets=[magnet],
+            sensors=[
+                Sensor(
+                    id="dual-die",
+                    name="dual-die",
+                    position=[0, 0, 4],
+                    rotation=[0, 0, 0],
+                    sensing_offsets=[[-0.5, 0, 0], [0.5, 0, 0]],
+                )
+            ],
+            field_lines=False,
+        )
+
+        field = simulate(request)["sensor_fields"]["dual-die"]
+
+        self.assertEqual(len(field["channel_fields"]), 2)
+        np.testing.assert_allclose(field["channel_fields"][0]["sample_position"], [-0.5, 0, 4])
+        np.testing.assert_allclose(field["channel_fields"][1]["sample_position"], [0.5, 0, 4])
+        np.testing.assert_allclose(field["sample_position"], [0, 0, 4])
+        np.testing.assert_allclose(
+            field["global"],
+            np.mean([channel["global"] for channel in field["channel_fields"]], axis=0),
+        )

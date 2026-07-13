@@ -5,12 +5,21 @@ import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei"
 import * as THREE from "three";
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
+  calculateDrv5055,
   calculateTad2141,
+  calculateTas8240,
+  calculateTmag5231,
+  calculateTmag5253,
   calculateTmag5170,
+  defaultHallRange,
+  Drv5055Range,
   HallRange,
+  normalizeHallRange,
   normalizeSensorModel,
   SENSOR_MODELS,
   SensorModelId,
+  Tmag5170Range,
+  Tmag5253Range,
 } from "./sensor-models";
 import {
   DEFAULT_MATERIAL_SETTINGS,
@@ -46,8 +55,14 @@ type Magnet = {
 
 type Sensor = { id: string; name: string; position: Vec3; rotation: Vec3; model: SensorModelId; hallRange: HallRange };
 type PlaneData = { points: Vec3[]; vectors: Vec3[]; magnitudes: number[] };
+type SensorField = {
+  local: Vec3;
+  global: Vec3;
+  sample_position: Vec3;
+  channel_fields?: Array<{ local: Vec3; global: Vec3; sample_position: Vec3 }>;
+};
 type Simulation = {
-  sensor_fields: Record<string, { local: Vec3; global: Vec3; sample_position: Vec3 }>;
+  sensor_fields: Record<string, SensorField>;
   plane: PlaneData;
   lines: Vec3[][];
   engine: string;
@@ -163,7 +178,8 @@ function SensorModel({ sensor, selected, onSelect }: { sensor: Sensor; selected:
   const rotation = sensor.rotation.map((v) => THREE.MathUtils.degToRad(v)) as Vec3;
   const definition = SENSOR_MODELS[sensor.model];
   const body = definition.bodyMm.map((v) => v * scale) as Vec3;
-  const sensingOffset = definition.sensingOffsetMm.map((v) => v * scale) as Vec3;
+  const sensingOffsets = (definition.sensingOffsetsMm ?? [definition.sensingOffsetMm])
+    .map((offset) => offset.map((v) => v * scale) as Vec3);
   const leadAxisIndex = definition.leadAxis === "x" ? 0 : 1;
   const rowAxisIndex = leadAxisIndex === 0 ? 1 : 0;
   const leadLength = Math.max(0.0002, (definition.leadSpanMm * scale - body[leadAxisIndex]) / 2);
@@ -174,20 +190,25 @@ function SensorModel({ sensor, selected, onSelect }: { sensor: Sensor; selected:
         <boxGeometry args={body} />
         <meshStandardMaterial color={selected ? "#167a5a" : "#212d29"} roughness={0.65} />
       </mesh>
-      {[-1, 1].flatMap((side) => Array.from({ length: definition.pinsPerSide }, (_, index) => {
-        const alongRow = definition.pinsPerSide === 1 ? 0 : (index / (definition.pinsPerSide - 1) - .5) * body[rowAxisIndex] * .72;
-        const leadCenter = side * (body[leadAxisIndex] / 2 + leadLength / 2);
-        const position: Vec3 = definition.leadAxis === "x" ? [leadCenter, alongRow, -body[2] * .32] : [alongRow, leadCenter, -body[2] * .32];
-        return <mesh key={`${side}-${index}`} position={position}><boxGeometry args={leadSize} /><meshStandardMaterial color="#b8b9b6" metalness={.55} roughness={.35} /></mesh>;
+      {[-1, 1].flatMap((side, sideIndex) => Array.from({ length: definition.pinRows[sideIndex] }, (_, index) => {
+        const pinCount = definition.pinRows[sideIndex];
+        const alongRow = pinCount === 1 ? 0 : (index / (pinCount - 1) - .5) * body[rowAxisIndex] * .72;
+        const noLeadOffset = definition.packageStyle === "no-lead" ? leadLength / 2 : 0;
+        const contactCenter = side * (body[leadAxisIndex] / 2 + leadLength / 2 - noLeadOffset);
+        const position: Vec3 = definition.leadAxis === "x" ? [contactCenter, alongRow, -body[2] * .48] : [alongRow, contactCenter, -body[2] * .48];
+        const contactSize = definition.packageStyle === "no-lead"
+          ? (definition.leadAxis === "x" ? [0.00034, 0.00028, 0.00005] : [0.00028, 0.00034, 0.00005] as Vec3)
+          : leadSize;
+        return <mesh key={`${side}-${index}`} position={position}><boxGeometry args={contactSize} /><meshStandardMaterial color="#b8b9b6" metalness={.55} roughness={.35} /></mesh>;
       }))}
       <mesh position={[body[0] * .34, body[1] * .34, body[2] * .51]}>
         <sphereGeometry args={[0.00016, 16, 8]} />
         <meshStandardMaterial color="#f4eee0" />
       </mesh>
-      <mesh position={sensingOffset}>
-        <sphereGeometry args={[0.00018, 16, 8]} />
-        <meshBasicMaterial color="#f0b447" depthTest={false} />
-      </mesh>
+      {sensingOffsets.map((sensingOffset, index) => <mesh key={index} position={sensingOffset}>
+          <sphereGeometry args={[0.00018, 16, 8]} />
+          <meshBasicMaterial color="#f0b447" depthTest={false} />
+        </mesh>)}
       <primitive object={new THREE.ArrowHelper(new THREE.Vector3(1,0,0), new THREE.Vector3(), .004, 0xdb5f52, .001, .0006)} />
       <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(), .004, 0x167a5a, .001, .0006)} />
       <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,0,1), new THREE.Vector3(), .004, 0x3f69c5, .001, .0006)} />
@@ -283,7 +304,50 @@ function HallTransferChart({ result }: { result: ReturnType<typeof calculateTmag
   );
 }
 
-function TmrWaveformChart({ result }: { result: ReturnType<typeof calculateTad2141> }) {
+function AnalogHallTransferChart({ result, name }: {
+  result: ReturnType<typeof calculateTmag5253>;
+  name: string;
+}) {
+  const markerX = 18 + Math.max(0, Math.min(1, (result.fieldMt + result.rangeMt) / (2 * result.rangeMt))) * 284;
+  const markerY = 96 - Math.max(0, Math.min(1, result.outputV / result.supplyV)) * 76;
+  return (
+    <div className="sensor-chart">
+      <div className="chart-title"><span>Ratiometric Z transfer</span><span>{round(result.sensitivityMvPerMt, 1)} mV/mT</span></div>
+      <svg viewBox="0 0 320 112" role="img" aria-label={`${name} Z-axis field to analog voltage transfer graph`}>
+        <line x1="18" y1="58" x2="302" y2="58" className="chart-grid" />
+        <line x1="160" y1="16" x2="160" y2="100" className="chart-grid" />
+        <path d="M 18 96 L 302 20" className="chart-line" />
+        <line x1={markerX} y1="100" x2={markerX} y2={markerY} stroke="#3f69c5" strokeDasharray="2 3" opacity=".55" />
+        <circle cx={markerX} cy={markerY} r="4" fill={result.saturated ? "#db5f52" : "#3f69c5"} />
+        <text x={markerX + 6} y={markerY - 5} fill={result.saturated ? "#db5f52" : "#3f69c5"}>{round(result.outputV, 2)} V</text>
+        <text x="18" y="109">−FS</text><text x="151" y="109">0</text><text x="287" y="109">+FS</text>
+      </svg>
+    </div>
+  );
+}
+
+function HallSwitchChart({ result }: { result: ReturnType<typeof calculateTmag5231> }) {
+  const maxMt = 3;
+  const scaleX = (field: number) => 18 + Math.min(maxMt, field) / maxMt * 284;
+  return (
+    <div className="sensor-chart">
+      <div className="chart-title"><span>Omnipolar hysteresis</span><span>|Bz|</span></div>
+      <svg viewBox="0 0 320 112" role="img" aria-label="TMAG5231 Hall switch operate and release threshold graph">
+        <line x1="18" y1="58" x2="302" y2="58" className="chart-grid" />
+        <line x1={scaleX(result.releaseMt)} y1="20" x2={scaleX(result.releaseMt)} y2="96" stroke="#d89533" strokeDasharray="3 3" />
+        <line x1={scaleX(result.operateMt)} y1="20" x2={scaleX(result.operateMt)} y2="96" stroke="#db5f52" strokeDasharray="3 3" />
+        <path d={`M 18 28 L ${scaleX(result.operateMt)} 28 L ${scaleX(result.operateMt)} 88 L 302 88`} className="chart-line" />
+        <circle cx={scaleX(result.magnitudeMt)} cy={result.active ? 88 : 28} r="5" fill={result.active ? "#167a5a" : "#3f69c5"} />
+        <text x={scaleX(result.releaseMt) - 12} y="108">BRP</text><text x={scaleX(result.operateMt) - 12} y="108">BOP</text>
+      </svg>
+    </div>
+  );
+}
+
+function TmrWaveformChart({ result, name }: {
+  result: { angleDeg: number; sinBridge: number; cosBridge: number };
+  name: string;
+}) {
   const points = Array.from({ length: 73 }, (_, index) => index * 5);
   const path = (kind: "sin" | "cos") => points.map((angle, index) => {
     const value = kind === "sin" ? Math.sin(angle * Math.PI / 180) : Math.cos(angle * Math.PI / 180);
@@ -293,7 +357,7 @@ function TmrWaveformChart({ result }: { result: ReturnType<typeof calculateTad21
   return (
     <div className="sensor-chart">
       <div className="chart-title"><span>Ideal internal TMR bridges</span><span>cos X · sin Y</span></div>
-      <svg viewBox="0 0 320 112" role="img" aria-label="TAD2141 ideal sine and cosine bridge waveforms">
+      <svg viewBox="0 0 320 112" role="img" aria-label={`${name} ideal sine and cosine bridge waveforms`}>
         <line x1="18" y1="58" x2="302" y2="58" className="chart-grid" />
         <line x1={markerX} y1="16" x2={markerX} y2="98" stroke="#d89533" strokeDasharray="3 3" />
         <path d={path("cos")} className="chart-line chart-x" />
@@ -316,6 +380,7 @@ export default function Simulator() {
   const [showArrows, setShowArrows] = useState(true);
   const [transformMode, setTransformMode] = useState<"translate" | "rotate">("translate");
   const [simulation, setSimulation] = useState<Simulation | null>(null);
+  const [switchStates, setSwitchStates] = useState<Record<string, boolean>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -341,6 +406,7 @@ export default function Simulator() {
             sensors: sensors.map((sensor) => ({
               ...sensor,
               sensing_offset: SENSOR_MODELS[sensor.model].sensingOffsetMm,
+              sensing_offsets: SENSOR_MODELS[sensor.model].sensingOffsetsMm,
             })),
             plane,
             plane_offset: planeOffset,
@@ -350,7 +416,18 @@ export default function Simulator() {
           }),
         });
         if (!response.ok) throw new Error(`Physics service returned ${response.status}`);
-        setSimulation(await response.json());
+        const nextSimulation = await response.json() as Simulation;
+        setSimulation(nextSimulation);
+        setSwitchStates((current) => {
+          let next = current;
+          sensors.filter((sensor) => sensor.model === "tmag5231-a1c").forEach((sensor) => {
+            const field = nextSimulation.sensor_fields[sensor.id]?.local;
+            if (!field) return;
+            const active = calculateTmag5231(field, current[sensor.id] ?? false).active;
+            if (active !== (current[sensor.id] ?? false)) next = { ...next, [sensor.id]: active };
+          });
+          return next;
+        });
         setError("");
       } catch (cause) {
         if ((cause as Error).name !== "AbortError") setError("The Magpylib service is not reachable. Start it with start-simulator.ps1.");
@@ -413,7 +490,7 @@ export default function Simulator() {
   };
 
   const exportProject = () => {
-    const blob = new Blob([JSON.stringify({ version: 4, magnets, sensors, view: { plane, planeOffset } }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ version: 5, magnets, sensors, view: { plane, planeOffset } }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -449,14 +526,17 @@ export default function Simulator() {
           remanence: Number(materialRemanence(settings, legacyRemanence).toFixed(3)),
         };
       }));
-      setSensors(importedSensors.map((sensor: Partial<Sensor> & { id?: string; name?: string }) => ({
-        id: sensor.id ?? `sensor-${Date.now()}`,
-        name: sensor.name ?? "Sensor probe",
-        position: sensor.position ?? [0, 0, -4],
-        rotation: sensor.rotation ?? [0, 0, 0],
-        model: normalizeSensorModel(sensor.model),
-        hallRange: sensor.hallRange === 25 || sensor.hallRange === 100 ? sensor.hallRange : 50,
-      })));
+      setSensors(importedSensors.map((sensor: Partial<Sensor> & { id?: string; name?: string }) => {
+        const model = normalizeSensorModel(sensor.model);
+        return {
+          id: sensor.id ?? `sensor-${Date.now()}`,
+          name: sensor.name ?? "Sensor probe",
+          position: sensor.position ?? [0, 0, -4],
+          rotation: sensor.rotation ?? [0, 0, 0],
+          model,
+          hallRange: normalizeHallRange(model, sensor.hallRange),
+        };
+      }));
       setPlane(project.view?.plane ?? "xy");
       setPlaneOffset(project.view?.planeOffset ?? 0);
       setSelectedId(project.magnets[0]?.id ?? "");
@@ -464,11 +544,25 @@ export default function Simulator() {
     event.target.value = "";
   };
 
-  const b = (activeSensor ? simulation?.sensor_fields[activeSensor.id]?.local : null) ?? [0, 0, 0] as Vec3;
+  const activeField = activeSensor ? simulation?.sensor_fields[activeSensor.id] : null;
+  const b = activeField?.local ?? [0, 0, 0] as Vec3;
   const bMag = magnitude(b);
-  const hallResult = activeSensor?.model === "tmag5170-a1" ? calculateTmag5170(b, activeSensor.hallRange) : null;
+  const hallResult = activeSensor?.model === "tmag5170-a1"
+    ? calculateTmag5170(b, normalizeHallRange("tmag5170-a1", activeSensor.hallRange) as Tmag5170Range)
+    : null;
+  const analogHallResult = activeSensor?.model === "tmag5253"
+    ? calculateTmag5253(b, normalizeHallRange("tmag5253", activeSensor.hallRange) as Tmag5253Range)
+    : activeSensor?.model === "drv5055-a3"
+      ? calculateDrv5055(b, normalizeHallRange("drv5055-a3", activeSensor.hallRange) as Drv5055Range)
+      : null;
+  const switchResult = activeSensor?.model === "tmag5231-a1c"
+    ? calculateTmag5231(b, switchStates[activeSensor.id] ?? false)
+    : null;
   const tmrResult = activeSensor?.model === "tad2141" ? calculateTad2141(b) : null;
-  const samplePosition = activeSensor ? simulation?.sensor_fields[activeSensor.id]?.sample_position : null;
+  const tasResult = activeSensor?.model === "tas8240-baaa"
+    ? calculateTas8240(b, activeField?.channel_fields?.map((channel) => channel.local))
+    : null;
+  const samplePosition = activeField?.sample_position ?? null;
 
   return (
     <main className="app-shell">
@@ -556,10 +650,12 @@ export default function Simulator() {
                 <div className="readout"><div className="readout-label">|B|</div><div className="readout-value">{activeSensor ? round(bMag, 3) : "—"}</div></div>
               </div>
               <div className="sample-note">
-                <span>Sensing center</span>
+                <span>{activeField?.channel_fields && activeField.channel_fields.length > 1 ? "Mean sensing center" : "Sensing center"}</span>
                 <strong>{samplePosition ? samplePosition.map((value) => round(value, 3)).join(", ") : "—"} mm</strong>
               </div>
-              <p className="hint">The field is sampled at the datasheet sensing center, then rotated into the package’s local X/Y/Z axes.</p>
+              <p className="hint">{activeField?.channel_fields && activeField.channel_fields.length > 1
+                ? `Magpylib samples all ${activeField.channel_fields.length} physical sensing sites; this panel shows their package-level mean in local X/Y/Z axes.`
+                : "The field is sampled at the datasheet sensing center, then rotated into the package’s local X/Y/Z axes."}</p>
             </div>
             <div className="sensor-output">
               <div className="section-head"><span className="section-title">Sensor output</span><span className="hint">{activeSensor ? `${activeSensor.name} · ${sensorModel.name}` : "Add a sensor to measure"}</span></div>
@@ -578,6 +674,38 @@ export default function Simulator() {
                   <HallTransferChart result={hallResult} />
                 </div>
               )}
+              {analogHallResult && activeSensor && (
+                <div className="output-layout">
+                  <div>
+                    <div className="output-summary"><strong>{round(analogHallResult.outputV, 3)} V</strong><span>{round(analogHallResult.outputRatio * 100, 2)}% of {round(analogHallResult.supplyV, 1)} V supply</span></div>
+                    <div className={`operating-badge ${analogHallResult.saturated ? "outside" : "normal"}`}>{analogHallResult.saturated ? `Beyond ±${analogHallResult.rangeMt} mT model range` : `Within ±${analogHallResult.rangeMt} mT range`}</div>
+                    <div className="metric-pairs">
+                      <span>Bz <b>{round(analogHallResult.fieldMt, 3)} mT</b></span>
+                      <span>VQ <b>{round(analogHallResult.quiescentV, 3)} V</b></span>
+                      <span>Sensitivity <b>{round(analogHallResult.sensitivityMvPerMt, 1)} mV/mT</b></span>
+                      <span>Ideal VOUT <b>{round(analogHallResult.idealOutputV, 3)} V</b></span>
+                    </div>
+                    <div className="model-foot">Local Z-axis response · {analogHallResult.bandwidthLabel} · Bx and By do not affect this ideal transfer.</div>
+                  </div>
+                  <AnalogHallTransferChart result={analogHallResult} name={sensorModel.name} />
+                </div>
+              )}
+              {switchResult && (
+                <div className="output-layout">
+                  <div>
+                    <div className="output-summary"><strong>{switchResult.active ? "ACTIVE" : "RELEASED"}</strong><span>Push-pull output {round(switchResult.outputV, 2)} V · active low</span></div>
+                    <div className={`operating-badge ${switchResult.active ? "normal" : "magnet-loss"}`}>{switchResult.transitionLabel}</div>
+                    <div className="metric-pairs">
+                      <span>Bz <b>{round(switchResult.fieldMt, 3)} mT</b></span>
+                      <span>|Bz| <b>{round(switchResult.magnitudeMt, 3)} mT</b></span>
+                      <span>BOP typ. <b>{round(switchResult.operateMt, 1)} mT</b></span>
+                      <span>BRP typ. <b>{round(switchResult.releaseMt, 1)} mT</b></span>
+                    </div>
+                    <div className="model-foot">10 Hz A1C option · {round(switchResult.supplyCurrentUa, 1)} µA typical at 3 V · omnipolar local Z sensing.</div>
+                  </div>
+                  <HallSwitchChart result={switchResult} />
+                </div>
+              )}
               {tmrResult && (
                 <div className="output-layout">
                   <div>
@@ -592,7 +720,29 @@ export default function Simulator() {
                     <div className="model-foot">{tmrResult.accuracyDeg ? `Datasheet angle limit: ±${tmrResult.accuracyDeg}°` : "No angle accuracy specified in this field region"}</div>
                     {!tmrResult.verticalQualified && <div className="vertical-warning">Bz is nonzero; TDK’s field-range table assumes Bz = 0 mT.</div>}
                   </div>
-                  <TmrWaveformChart result={tmrResult} />
+                  <TmrWaveformChart result={tmrResult} name={sensorModel.name} />
+                </div>
+              )}
+              {tasResult && (
+                <div className="output-layout">
+                  <div>
+                    <div className="output-summary"><strong>{tasResult.angleValid ? `${round(tasResult.angleDeg, 3)}°` : "—"}</strong><span>{tasResult.angleValid ? "Mean two-site analog angle" : "Angle output not qualified"}</span></div>
+                    <div className={`operating-badge ${tasResult.fieldState}`}>{tasResult.fieldLabel}</div>
+                    <div className="metric-pairs">
+                      <span>Bxy <b>{round(tasResult.inPlaneMt, 3)} mT</b></span>
+                      <span>Bz <b>{round(tasResult.verticalMt, 3)} mT</b></span>
+                      <span>Output <b>{round(tasResult.outputVpP, 1)} Vp-p</b></span>
+                      <span>Sensing sites <b>{activeField?.channel_fields?.length ?? 1}</b></span>
+                    </div>
+                    <div className="digital-table">
+                      {tasResult.channels.map((channel) => <div className="digital-row" key={channel.bridge}>
+                        <b>BR{channel.bridge}</b><span>site {channel.site}</span><span>{channel.signal.toUpperCase()}</span><code>{round(channel.outputV, 3)} V</code>
+                      </div>)}
+                    </div>
+                    <div className="model-foot">Datasheet angle error: ±{tasResult.accuracyDeg ?? "—"}° over temperature; ±{tasResult.typicalAccuracyDeg ?? "—"}° typical at 25 °C.</div>
+                    {!tasResult.verticalQualified && <div className="vertical-warning">Bz is nonzero; TDK’s field-range table assumes an in-plane field.</div>}
+                  </div>
+                  <TmrWaveformChart result={tasResult} name={sensorModel.name} />
                 </div>
               )}
             </div>
@@ -671,9 +821,11 @@ export default function Simulator() {
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 10 }}>Sensor model</div>
                 <div className="field" style={{ marginBottom: 9 }}><label>Name</label><input value={selectedSensor.name} onChange={(e) => updateSensor(selectedSensor.id, { name: e.target.value })} /></div>
-                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => updateSensor(selectedSensor.id, { model: e.target.value as SensorModelId })}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
+                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => { const model = e.target.value as SensorModelId; updateSensor(selectedSensor.id, { model, hallRange: defaultHallRange(model) }); }}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
                 <div style={{ marginTop: 10 }}><div className="object-name">{sensorModel.technology}</div><div className="object-meta" style={{ marginTop: 4 }}>{sensorModel.detail}</div></div>
                 {selectedSensor.model === "tmag5170-a1" && <div className="field" style={{ marginTop: 10 }}><label>Magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="25">±25 mT</option><option value="50">±50 mT</option><option value="100">±100 mT</option></select></div>}
+                {selectedSensor.model === "tmag5253" && <div className="field" style={{ marginTop: 10 }}><label>Device option / magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="20">BA1 · ±20 mT</option><option value="40">BA2 · ±40 mT</option><option value="80">BA3 · ±80 mT</option><option value="160">BA4 · ±160 mT</option></select></div>}
+                {selectedSensor.model === "drv5055-a3" && <div className="field" style={{ marginTop: 10 }}><label>Device option / magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="21">A1 · ±21 mT</option><option value="42">A2 · ±42 mT</option><option value="85">A3 · ±85 mT</option><option value="169">A4 · ±169 mT</option></select></div>}
                 <div style={{ marginTop: 8 }}><a className="datasheet-link" href={sensorModel.source} target="_blank" rel="noreferrer">Open source datasheet ↗</a></div>
               </section>
               <section className="side-section">
@@ -682,14 +834,18 @@ export default function Simulator() {
               </section>
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Mechanical model</div>
-                <div className="mechanical-grid"><span>Package</span><b>{sensorModel.packageName}</b><span>Body</span><b>{sensorModel.bodyMm.join(" × ")} mm</b><span>Lead span</span><b>{sensorModel.leadSpanMm} mm</b><span>Active offset</span><b>{sensorModel.sensingOffsetMm.map((value) => round(value, 2)).join(", ")} mm</b></div>
+                <div className="mechanical-grid"><span>Package</span><b>{sensorModel.packageName}</b><span>Body</span><b>{sensorModel.bodyMm.join(" × ")} mm</b><span>{sensorModel.packageStyle === "no-lead" ? "Pad span" : "Lead span"}</span><b>{sensorModel.leadSpanMm} mm</b><span>Active site{sensorModel.sensingOffsetsMm ? "s" : " offset"}</span><b>{sensorModel.sensingOffsetsMm ? `${sensorModel.sensingOffsetsMm.length} sites` : `${sensorModel.sensingOffsetMm.map((value) => round(value, 2)).join(", ")} mm`}</b></div>
                 <p className="hint">{sensorModel.mechanicalNote}</p>
               </section>
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Model interpretation</div>
-                <p className="hint">The gold point in 3D is the field observer. Package rotation changes both its world position and how the global field resolves onto local axes.</p>
+                <p className="hint">Each gold point in 3D is a physical field observer. Package rotation changes its world position and how the global field resolves onto local axes.</p>
                 {selectedSensor.model === "tmag5170-a1" && <p className="hint">Codes model fast 12-bit conversion stored in the upper 12 bits of the signed 16-bit result register. Datasheet sensitivity error, offset, noise, temperature drift, and timing are reported limits, not injected as random error.</p>}
+                {selectedSensor.model === "tmag5253" && <p className="hint">The ideal 3.3 V ratiometric transfer uses local Bz and the selected BA sensitivity. Output headroom is limited to 0.2 V through VCC − 0.2 V. Duty-cycle timing and errors are reported, not dynamically injected.</p>}
+                {selectedSensor.model === "drv5055-a3" && <p className="hint">The ideal 5 V ratiometric transfer uses local Bz and the selected A-option sensitivity. Output headroom is limited to 0.2 V through VCC − 0.2 V.</p>}
+                {selectedSensor.model === "tmag5231-a1c" && <p className="hint">The A1C model applies typical omnipolar |Bz| operate and release thresholds with stateful hysteresis and an active-low push-pull output.</p>}
                 {selectedSensor.model === "tad2141" && <p className="hint">Angle and ideal internal bridge values use atan2(By, Bx). The ±0.2° normal-range or ±0.7° extended-range limit is reported, not injected as random error.</p>}
+                {selectedSensor.model === "tas8240-baaa" && <p className="hint">Magpylib samples both physical dies. Bridge 1 (COS1) and bridge 2 (SIN2) use site 1; bridge 3 (COS3) and bridge 4 (SIN4) use site 2. Together they form two redundant angle pairs, and the package readout is their vector-field mean.</p>}
                 <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 10 }} onClick={() => { setSensors((items) => items.filter((item) => item.id !== selectedSensor.id)); setSelectedId(""); }}>Delete sensor</button>
               </section>
             </>

@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { calculateTad2141, calculateTmag5170, SENSOR_MODELS } from "./sensor-models.ts";
+import {
+  calculateDrv5055,
+  calculateTad2141,
+  calculateTas8240,
+  calculateTmag5231,
+  calculateTmag5253,
+  calculateTmag5170,
+  normalizeHallRange,
+  normalizeSensorModel,
+  SENSOR_MODELS,
+} from "./sensor-models.ts";
 
 test("TMAG5170 uses the datasheet Hall-center offset in local axes", () => {
   assert.deepEqual(SENSOR_MODELS["tmag5170-a1"].sensingOffsetMm, [-0.27, -0.04, 0.23]);
@@ -42,4 +52,56 @@ test("TAD2141 encodes XY angle and classifies datasheet field regions", () => {
   assert.equal(magnetLoss.angleDeg, 0);
   assert.equal(magnetLoss.angleValid, false);
   assert.equal(calculateTad2141([201, 0, 0]).fieldState, "absolute-max");
+});
+
+test("TMAG5253 uses its selected BA sensitivity and only local Bz", () => {
+  const result = calculateTmag5253([500, -500, 40], 40);
+
+  assert.ok(Math.abs(result.outputV - 2.85) < 1e-12);
+  assert.equal(result.sensitivityMvPerMt, 30);
+  assert.equal(result.saturated, false);
+  assert.equal(calculateTmag5253([0, 0, 81], 80).saturated, true);
+});
+
+test("DRV5055 A3 models its 5 V ratiometric Z-axis transfer", () => {
+  const result = calculateDrv5055([20, 20, 20], 85);
+
+  assert.equal(result.outputV, 3);
+  assert.equal(result.quiescentV, 2.5);
+  assert.equal(result.sensitivityMvPerMt, 25);
+});
+
+test("TMAG5231 A1C preserves switch state inside the hysteresis band", () => {
+  const operated = calculateTmag5231([0, 0, 2], false);
+  const held = calculateTmag5231([0, 0, 1.5], operated.active);
+  const released = calculateTmag5231([0, 0, 1], held.active);
+
+  assert.equal(operated.active, true);
+  assert.equal(held.active, true);
+  assert.equal(released.active, false);
+  assert.equal(operated.outputV, 0.1);
+});
+
+test("TAS8240 exposes both physical sensing sites and four bridge outputs", () => {
+  assert.deepEqual(SENSOR_MODELS["tas8240-baaa"].sensingOffsetsMm, [[-0.425, 0, 0.27], [0.425, 0, 0.27]]);
+
+  const result = calculateTas8240([20, 20, 0], [[20, 0, 0], [0, 20, 0]]);
+
+  assert.equal(result.fieldState, "normal");
+  assert.equal(result.angleDeg, 45);
+  assert.equal(result.channels.length, 4);
+  assert.equal(result.channels[0].site, 1);
+  assert.equal(result.channels[2].site, 2);
+  assert.equal(result.channels[0].signal, "cos");
+  assert.equal(result.channels[1].signal, "sin");
+  assert.equal(result.channels[0].outputV, 3.25);
+  assert.equal(result.channels[3].outputV, 3.25);
+});
+
+test("sensor project migration recognizes new models and restores valid default ranges", () => {
+  assert.equal(normalizeSensorModel("tmag5253"), "tmag5253");
+  assert.equal(normalizeSensorModel("tas8240-baaa"), "tas8240-baaa");
+  assert.equal(normalizeHallRange("tmag5253", 40), 40);
+  assert.equal(normalizeHallRange("tmag5253", 50), 80);
+  assert.equal(normalizeHallRange("drv5055-a3", 50), 85);
 });

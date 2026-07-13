@@ -33,6 +33,7 @@ class Sensor(BaseModel):
     position: list[float] = Field(min_length=3, max_length=3)
     rotation: list[float] = Field(min_length=3, max_length=3)
     sensing_offset: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    sensing_offsets: list[list[float]] | None = None
 
 
 class SimulationRequest(BaseModel):
@@ -157,19 +158,41 @@ def simulate(request: SimulationRequest):
     sources = build_sources(request.magnets)
     sensor_fields = {}
     if request.sensors:
-        sensor_positions = np.asarray([
-            np.asarray(sensor.position, dtype=float)
-            + Rotation.from_euler("xyz", sensor.rotation, degrees=True).apply(sensor.sensing_offset)
-            for sensor in request.sensors
-        ], dtype=float)
-        global_fields = sample_field(sources, sensor_positions)
-        for sensor, sensor_position, sensor_global in zip(request.sensors, sensor_positions, global_fields, strict=True):
+        sensor_positions: list[np.ndarray] = []
+        sensor_slices: list[tuple[int, int]] = []
+        for sensor in request.sensors:
             sensor_rotation = Rotation.from_euler("xyz", sensor.rotation, degrees=True)
-            sensor_local = sensor_rotation.inv().apply(sensor_global)
+            offsets = sensor.sensing_offsets or [sensor.sensing_offset]
+            if any(len(offset) != 3 for offset in offsets):
+                raise ValueError("Each sensing offset must contain exactly three coordinates")
+            start = len(sensor_positions)
+            sensor_positions.extend(
+                np.asarray(sensor.position, dtype=float)
+                + sensor_rotation.apply(np.asarray(offset, dtype=float))
+                for offset in offsets
+            )
+            sensor_slices.append((start, len(sensor_positions)))
+
+        position_array = np.asarray(sensor_positions, dtype=float)
+        global_fields = sample_field(sources, position_array)
+        for sensor, (start, end) in zip(request.sensors, sensor_slices, strict=True):
+            sensor_rotation = Rotation.from_euler("xyz", sensor.rotation, degrees=True)
+            site_positions = position_array[start:end]
+            site_global = global_fields[start:end]
+            site_local = sensor_rotation.inv().apply(site_global)
+            channels = [
+                {
+                    "local": local.tolist(),
+                    "global": global_field.tolist(),
+                    "sample_position": position.tolist(),
+                }
+                for local, global_field, position in zip(site_local, site_global, site_positions, strict=True)
+            ]
             sensor_fields[sensor.id] = {
-                "local": sensor_local.tolist(),
-                "global": sensor_global.tolist(),
-                "sample_position": sensor_position.tolist(),
+                "local": np.mean(site_local, axis=0).tolist(),
+                "global": np.mean(site_global, axis=0).tolist(),
+                "sample_position": np.mean(site_positions, axis=0).tolist(),
+                "channel_fields": channels,
             }
 
     points = plane_points(request.plane, request.plane_offset, request.span, request.resolution)

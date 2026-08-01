@@ -1,16 +1,19 @@
 # FluxLab
 
-FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR sensor experiments. Magpylib computes the magnetic field; the web interface provides the 3D scene, live controls, field visualization, and datasheet-level sensor interpretation.
+FluxLab is a local, interactive magnetic-system simulator for permanent magnets, linear soft-magnetic plates, and Hall-effect/TMR sensor experiments. Magpylib computes permanent-magnet fields, `magpylib-material-response` solves induced plate magnetization, and the web interface provides the 3D scene, motion controls, field visualization, and datasheet-level sensor interpretation.
 
 ## Included in this version
 
 - Multiple cylinder and cuboid permanent magnets
+- Multiple movable rectangular soft-magnetic plates with position, rotation, dimensions, visibility, duplication, and deletion
+- Sourced presets for CarTech Electrical Iron, Carpenter 430FR, Silicon Core Iron B-FM, Hiperco 50, HyMu 80, and TDK N87 ferrite, plus custom linear materials
+- Preview/refined Method-of-Moments meshes, geometry/material solution caching, and per-plate saturation-validity diagnostics
 - Live position, rotation, geometry, and polarity controls
 - Manufacturer grade selection for sintered NdFeB, SmCo, bonded NdFeB, AlNiCo, ceramic, and rubber/flexible magnets
 - Low/average/high grade remanence plus reversible temperature correction from a 20 °C baseline
 - Direct move and rotate handles in the XYZ scene
-- Multi-magnet motion runs with per-magnet end position/rotation, a shared frame count, pause/resume/replay, and manual frame stepping
-- Combined 3D field lines and XY/XZ/YZ vector planes
+- Precomputed permanent-magnet and soft-plate motion runs with independent end transforms, shared frame count, progress/cancellation, refinement, pause/resume/replay, and manual scrubbing
+- Combined permanent-plus-induced 3D field lines and XY/XZ/YZ vector planes
 - Multiple independently movable and rotatable sensor probes with local X/Y/Z readouts
 - TI TMAG5170 A1 signed 12-bit Hall model with selectable ±25/±50/±100 mT range
 - TI TMAG5253 BA low-power Z-axis linear Hall model with four ratiometric range options
@@ -24,7 +27,8 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 - Datasheet package envelopes, pin/pad spans, local axes, and single- or multi-site sensing-center sampling
 - Live digital Hall, analog Hall, Hall-switch hysteresis, linear TMR bridge, and TMR sine/cosine diagnostic graphs
 - A four-case reference benchmark library with direct, geometry-only, and fitted comparisons
-- Save and open FluxLab project JSON files
+- CSV fixture-measurement import with replicate statistics and simulated-versus-measured comparisons
+- Version 7 project JSON save/open with migration from versions 1-6
 
 ## Start the simulator
 
@@ -47,19 +51,35 @@ Use the **Reference benchmarks** dropdown in the left sidebar to replace the sce
 
 Each case has live sweep controls, published-versus-simulated metrics where numeric targets exist, an assumption note, and a direct link to the source. Importable copies live in `examples/`.
 
+## Soft magnetic plates
+
+Use **Add soft plate** to place a gray cuboid in the scene. Its inspector separates sourced manufacturer presets from custom linear materials and exposes the plate dimensions and both current and motion-end transforms. FluxLab meshes all visible plates and solves their mutual induced magnetization in the field of every visible permanent magnet. Moving a sensor or changing a visualization reuses the solved material state; changing magnetic geometry, material, motion targets, or quality invalidates it.
+
+Interactive solves target about 96 cells with a 128-cell cap. **Refine current frame** and **Refine all frames** target about 384 cells with a 512-cell cap. Each plate reports mean and peak induced polarization, cell count, and percentage of its saturation reference. Results are marked `near_limit` at 75% and `outside_linear_model` at 100%; values are never clamped to imitate saturation.
+
+The feature is mathematically verified against the dependency's bundled ANSYS reference case. Physical status remains **bench validation pending** until fixture measurements are imported and pass. Download the CSV template from the validation panel or use `examples/soft-material-bench-template.csv`; the repeatable fixture and acceptance protocol are documented in `docs/soft-magnetic-validation.md`.
+
+Material values and limitations are stored with each catalog entry. Launch sources are the [Carpenter soft-magnetic/ferritic comparison](https://www.carpentertechnology.com/blog/ferritic-stainless-steels-for-electromechanical-devices), [Hiperco 50 product data](https://www.carpentertechnology.com/alloy-finder/Hiperco-50), [HyMu 80 annealing guidance](https://www.carpentertechnology.com/blog/controlling-annealing-and-magnetic-treatment-parameters), and [TDK N87 material data](https://www.tdk-electronics.tdk.com/download/528882/3226013b0ed82a6a2af3666f537cbf83/pdf-n87.pdf). The backend pins [`magpylib-material-response==0.4.0`](https://github.com/magpylib/magpylib-material-response); `start-simulator.ps1` synchronizes the Python environment before launch.
+
 ## Model boundary
 
-The current solver models permanent magnets in air with uniform magnetization and quasi-static motion. Material grade and temperature set that fixed polarization through the datasheet remanence and reversible temperature coefficient. Published coercivity is displayed as a reference limit, but FluxLab does not calculate a load line, irreversible demagnetization, nearby steel, magnetic shielding, nonlinear permeability, saturation, hysteresis, eddy currents, or magnetic aging. Those cases require a finite-element/material solver.
+Permanent magnets use uniform fixed polarization in a quasi-static model. Material grade and temperature set that polarization through datasheet remanence and its reversible temperature coefficient. Soft plates use static, isotropic, linear susceptibility and interacting cuboid cells. The model reports proximity to a catalog saturation reference, but does not clamp magnetization or solve a nonlinear B-H curve. It excludes hysteresis, soft-material remanence, eddy currents and frequency-dependent loss, force/torque, heating, structural contact, load-line demagnetization, and magnetic aging. Configurations outside the linear-valid range require a nonlinear FEM solver.
 
 The Hall and TMR outputs are deterministic system-level transfer models based on the manufacturers' published behavior. Datasheet accuracy, offset, noise, temperature drift, and timing limits are reported where applicable but are not injected as random error. They are not semiconductor or tunnel-junction device simulations.
 
 ## Main files
 
-- `app/motion-simulation.ts` — multi-magnet transform capture, frame interpolation, and project-data normalization
+- `app/motion-simulation.ts` — scene-object transform capture and frame interpolation
 - `app/simulator.tsx` — interactive application, 3D scene, and sensor output panels
+- `app/soft-magnetic-materials.ts` — soft-body types, catalog adapter, custom materials, and project migration
+- `app/bench-validation.ts` — fixture CSV parsing, replicate statistics, and acceptance calculations
 - `app/reference-benchmarks.ts` — benchmark catalog, scene geometry, sweep points, and provenance labels
 - `app/magnet-materials.ts` — manufacturer grade catalog and temperature/remanence calculations
 - `app/sensor-models.ts` — datasheet provenance, package geometry, and transfer calculations
 - `backend/main.py` — Magpylib API, vector sampling, and field-line tracing
+- `backend/material_solver.py` — soft-body meshing, Method-of-Moments solve, caching, and validity diagnostics
+- `backend/material_validation.py` — reproducible ANSYS reference/convergence comparison
 - `backend/requirements.txt` — Python dependencies
+- `data/soft-magnetic-materials.json` — shared sourced soft-material catalog
+- `docs/soft-magnetic-validation.md` — physical fixture and CSV validation protocol
 - `start-simulator.ps1` — local launcher

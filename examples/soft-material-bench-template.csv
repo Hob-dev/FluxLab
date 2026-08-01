@@ -1,0 +1,6 @@
+case_id,material_id,plate_x_mm,plate_y_mm,plate_z_mm,plate_px_mm,plate_py_mm,plate_pz_mm,plate_rx_deg,plate_ry_deg,plate_rz_deg,magnet_x_mm,magnet_y_mm,magnet_z_mm,magnet_px_mm,magnet_py_mm,magnet_pz_mm,magnet_rx_deg,magnet_ry_deg,magnet_rz_deg,magnet_remanence_mt,sensor_px_mm,sensor_py_mm,sensor_pz_mm,sensor_rx_deg,sensor_ry_deg,sensor_rz_deg,axis,temperature_c,measured_mt,uncertainty_mt,replicate
+steel-gap-1,cartech-430fr,12,12,1,0,0,0,0,0,0,4,4,2,0,0,4,0,0,0,1200,0,0,-2,0,0,0,z,20,10.0,0.5,1
+steel-gap-1,cartech-430fr,12,12,1,0,0,0,0,0,0,4,4,2,0,0,4,0,0,0,1200,0,0,-2,0,0,0,z,20,10.1,0.5,2
+steel-gap-1,cartech-430fr,12,12,1,0,0,0,0,0,0,4,4,2,0,0,4,0,0,0,1200,0,0,-2,0,0,0,z,20,9.9,0.5,3
+steel-gap-1,cartech-430fr,12,12,1,0,0,0,0,0,0,4,4,2,0,0,4,0,0,0,1200,0,0,-2,0,0,0,z,20,10.0,0.5,4
+steel-gap-1,cartech-430fr,12,12,1,0,0,0,0,0,0,4,4,2,0,0,4,0,0,0,1200,0,0,-2,0,0,0,z,20,10.2,0.5,5

@@ -24,8 +24,10 @@ function Stop-FluxLabApiListener {
 
 if (-not (Test-Path ".venv\Scripts\python.exe")) {
   python -m venv .venv
-  .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 }
+
+# Keep existing environments synchronized when solver dependencies change.
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 
 # A previous frontend terminal can leave its detached API running. Replace only
 # a listener that is demonstrably this workspace's FluxLab service.

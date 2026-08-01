@@ -5,16 +5,23 @@ import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei"
 import * as THREE from "three";
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
+  calculateCt130,
   calculateDrv5055,
   calculateTad2141,
   calculateTas8240,
+  calculateTmag5133,
+  calculateTmag5134,
   calculateTmag5231,
   calculateTmag5253,
   calculateTmag5170,
+  calculateTmr2584,
   defaultHallRange,
   Drv5055Range,
+  Drv5055SupplyV,
+  DualHallSwitchState,
   HallRange,
   normalizeHallRange,
+  normalizeDrv5055Supply,
   normalizeSensorModel,
   SENSOR_MODELS,
   SensorModelId,
@@ -43,6 +50,17 @@ import {
   Shape,
   Vec3,
 } from "./reference-benchmarks";
+import {
+  captureMagnetTransforms,
+  DEFAULT_MOTION_STEPS,
+  MagnetTransform,
+  MagnetTransforms,
+  magnetsAtMotionFrame,
+  MAX_MOTION_STEPS,
+  MIN_MOTION_STEPS,
+  normalizeMotionSteps,
+  normalizeMotionTargets,
+} from "./motion-simulation";
 
 type PlaneData = { points: Vec3[]; vectors: Vec3[]; magnitudes: number[] };
 type SensorField = {
@@ -89,7 +107,7 @@ const initialMagnets: Magnet[] = [
 ];
 
 const initialSensors: Sensor[] = [
-  { id: "sensor-1", name: "Sensor probe 1", position: [0, 0, -4], rotation: [0, 0, 0], model: "tmag5170-a1", hallRange: 50 },
+  { id: "sensor-1", name: "Sensor probe 1", position: [0, 0, -4], rotation: [0, 0, 0], model: "tmag5170-a1", hallRange: 50, supplyVoltage: 5 },
 ];
 
 const round = (value: number, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) : "—";
@@ -98,9 +116,10 @@ const rangeLabel = (range: [number, number], unit: string) => range[0] === range
   ? `${round(range[0], 1)} ${unit}`
   : `${round(range[0], 1)}–${round(range[1], 1)} ${unit}`;
 
-function PoleMagnet({ magnet, selected, onSelect, onTransform, transformMode }: {
+function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform, transformMode }: {
   magnet: Magnet;
   selected: boolean;
+  transformEnabled: boolean;
   onSelect: () => void;
   onTransform: (position: Vec3, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
@@ -144,7 +163,7 @@ function PoleMagnet({ magnet, selected, onSelect, onTransform, transformMode }: 
     </group>
   );
 
-  if (!selected) return content;
+  if (!selected || !transformEnabled) return content;
   return (
     <TransformControls
       mode={transformMode}
@@ -217,7 +236,7 @@ function FieldArrow({ point, vector, max }: { point: Vec3; vector: Vec3; max: nu
   return <primitive object={object} />;
 }
 
-function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onMove, onRotate, transformMode, showArrows, showLines }: {
+function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onMove, onRotate, transformMode, transformLocked, showArrows, showLines }: {
   magnets: Magnet[];
   sensors: Sensor[];
   simulation: Simulation | null;
@@ -226,6 +245,7 @@ function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onM
   onMove: (id: string, position: Vec3) => void;
   onRotate: (id: string, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
+  transformLocked: boolean;
   showArrows: boolean;
   showLines: boolean;
 }) {
@@ -238,7 +258,7 @@ function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onM
       <Grid args={[.04, .04]} cellSize={.001} sectionSize={.005} cellColor="#c7cbc5" sectionColor="#9ca69f" fadeDistance={.065} infiniteGrid />
       <axesHelper args={[.014]} />
       {magnets.map((magnet) => (
-        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMove(magnet.id, position); if (transformMode === "rotate") onRotate(magnet.id, rotation); }} transformMode={transformMode} />
+        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMove(magnet.id, position); if (transformMode === "rotate") onRotate(magnet.id, rotation); }} transformMode={transformMode} />
       ))}
       {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} onSelect={() => onSelect(sensor.id)} />)}
       {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
@@ -250,7 +270,7 @@ function MagneticScene({ magnets, sensors, simulation, selectedId, onSelect, onM
   );
 }
 
-function TripleInput({ label, value, unit, onChange }: { label: string; value: Vec3; unit: string; onChange: (next: Vec3) => void }) {
+function TripleInput({ label, value, unit, disabled = false, onChange }: { label: string; value: Vec3; unit: string; disabled?: boolean; onChange: (next: Vec3) => void }) {
   return (
     <>
       <div className="section-title" style={{ marginBottom: 7 }}>{label}</div>
@@ -259,13 +279,128 @@ function TripleInput({ label, value, unit, onChange }: { label: string; value: V
           <div className="field" key={axis}>
             <label>{axis}</label>
             <div className="field-unit">
-              <input type="number" step={unit === "°" ? 5 : .5} value={round(value[index], 2)} onChange={(e) => { const n = [...value] as Vec3; n[index] = Number(e.target.value); onChange(n); }} />
+              <EditableNumberInput
+                ariaLabel={`${label} ${axis}`}
+                disabled={disabled}
+                step={unit === "°" ? 5 : .5}
+                value={value[index]}
+                onCommit={(nextValue) => {
+                  const next = [...value] as Vec3;
+                  next[index] = nextValue;
+                  onChange(next);
+                }}
+              />
               <span>{unit}</span>
             </div>
           </div>
         ))}
       </div>
     </>
+  );
+}
+
+function EditableNumberInput({
+  ariaLabel,
+  disabled = false,
+  max,
+  min,
+  normalize = (next) => next,
+  precision = 2,
+  step,
+  value,
+  onCommit,
+}: {
+  ariaLabel: string;
+  disabled?: boolean;
+  max?: number;
+  min?: number;
+  normalize?: (next: number) => number;
+  precision?: number;
+  step: number;
+  value: number;
+  onCommit: (next: number) => void;
+}) {
+  const formattedValue = round(value, precision);
+  const input = useRef<HTMLInputElement>(null);
+  const editing = useRef(false);
+  const commitTimer = useRef<number | null>(null);
+  const cancelOnBlur = useRef(false);
+
+  const clearCommitTimer = () => {
+    if (commitTimer.current !== null) {
+      window.clearTimeout(commitTimer.current);
+      commitTimer.current = null;
+    }
+  };
+
+  const parseDraft = (text: string) => {
+    if (text.trim() === "") return null;
+    const next = Number(text);
+    return Number.isFinite(next) ? next : null;
+  };
+
+  const commitDraft = (text: string) => {
+    clearCommitTimer();
+    const parsed = parseDraft(text);
+    if (parsed === null) return null;
+    const next = normalize(parsed);
+    if (next !== value) onCommit(next);
+    return next;
+  };
+
+  useEffect(() => {
+    if (!editing.current && input.current) input.current.value = formattedValue;
+  }, [formattedValue]);
+
+  useEffect(() => () => {
+    if (commitTimer.current !== null) window.clearTimeout(commitTimer.current);
+  }, []);
+
+  return (
+    <input
+      aria-label={ariaLabel}
+      disabled={disabled}
+      max={max}
+      min={min}
+      ref={input}
+      type="number"
+      step={step}
+      defaultValue={formattedValue}
+      onFocus={() => { editing.current = true; }}
+      onChange={(event) => {
+        const nextDraft = event.target.value;
+        clearCommitTimer();
+        const parsed = parseDraft(nextDraft);
+        if (parsed !== null) {
+          commitTimer.current = window.setTimeout(() => {
+            commitTimer.current = null;
+            const next = normalize(parsed);
+            onCommit(next);
+          }, 240);
+        }
+      }}
+      onBlur={(event) => {
+        editing.current = false;
+        if (cancelOnBlur.current) {
+          cancelOnBlur.current = false;
+          clearCommitTimer();
+          event.currentTarget.value = formattedValue;
+        } else {
+          const next = commitDraft(event.currentTarget.value);
+          if (next !== null) event.currentTarget.value = round(next, precision);
+          else event.currentTarget.value = formattedValue;
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") event.currentTarget.blur();
+        if (event.key === "Escape") {
+          cancelOnBlur.current = true;
+          clearCommitTimer();
+          event.currentTarget.value = formattedValue;
+          event.currentTarget.blur();
+        }
+      }}
+    />
   );
 }
 
@@ -334,6 +469,61 @@ function HallSwitchChart({ result }: { result: ReturnType<typeof calculateTmag52
   );
 }
 
+function DualHallSwitchChart({ result, name }: {
+  result: ReturnType<typeof calculateTmag5133>;
+  name: string;
+}) {
+  const maxMt = result.operateMt * 1.6;
+  const scaleX = (field: number) => 18 + (Math.max(-maxMt, Math.min(maxMt, field)) + maxMt) / (2 * maxMt) * 284;
+  const markerColor = result.positive.active || result.negative.active ? "#167a5a" : "#3f69c5";
+  return (
+    <div className="sensor-chart">
+      <div className="chart-title"><span>Dual-unipolar X hysteresis</span><span>−Bx / +Bx</span></div>
+      <svg viewBox="0 0 320 112" role="img" aria-label={`${name} X-axis dual-unipolar Hall switch threshold graph`}>
+        <rect x="18" y="22" width={scaleX(-result.operateMt) - 18} height="66" fill="#edf3fb" />
+        <rect x={scaleX(result.operateMt)} y="22" width={302 - scaleX(result.operateMt)} height="66" fill="#edf7f2" />
+        <line x1="18" y1="58" x2="302" y2="58" className="chart-grid" />
+        <line x1="160" y1="18" x2="160" y2="96" className="chart-grid" />
+        {[-result.operateMt, -result.releaseMt, result.releaseMt, result.operateMt].map((threshold, index) => (
+          <line key={threshold} x1={scaleX(threshold)} y1="20" x2={scaleX(threshold)} y2="96" stroke={index === 0 || index === 3 ? "#db5f52" : "#d89533"} strokeDasharray="3 3" />
+        ))}
+        <circle cx={scaleX(result.fieldMt)} cy="58" r="5" fill={markerColor} />
+        <text x="18" y="108">−Bx active</text><text x="148" y="108">0</text><text x="257" y="108">+Bx active</text>
+      </svg>
+    </div>
+  );
+}
+
+function ZAxisTmrTransferChart({ result, name }: {
+  result: ReturnType<typeof calculateTmr2584>;
+  name: string;
+}) {
+  const limit = result.outputLimitMt;
+  const maxOutput = Math.max(1e-9, Math.abs(limit * result.sensitivityMvPerVPerMt));
+  const x = (field: number) => 18 + (Math.max(-limit, Math.min(limit, field)) + limit) / (2 * limit) * 284;
+  const y = (output: number) => 58 - Math.max(-1, Math.min(1, output / maxOutput)) * 38;
+  const lineStart = -limit * result.sensitivityMvPerVPerMt;
+  const lineEnd = limit * result.sensitivityMvPerVPerMt;
+  const markerColor = result.fieldState === "linear" ? "#3f69c5" : result.fieldState === "outside-linear" ? "#d89533" : "#db5f52";
+  return (
+    <div className="sensor-chart">
+      <div className="chart-title"><span>Normalized Z bridge transfer</span><span>{round(result.sensitivityMvPerVPerMt, 2)} mV/V/mT</span></div>
+      <svg viewBox="0 0 320 112" role="img" aria-label={`${name} Z-axis field to differential TMR bridge output graph`}>
+        <line x1="18" y1="58" x2="302" y2="58" className="chart-grid" />
+        <line x1="160" y1="16" x2="160" y2="100" className="chart-grid" />
+        {result.linearRangeMt < limit && <>
+          <line x1={x(-result.linearRangeMt)} y1="18" x2={x(-result.linearRangeMt)} y2="98" stroke="#d89533" strokeDasharray="3 3" />
+          <line x1={x(result.linearRangeMt)} y1="18" x2={x(result.linearRangeMt)} y2="98" stroke="#d89533" strokeDasharray="3 3" />
+        </>}
+        <path d={`M 18 ${y(lineStart)} L 302 ${y(lineEnd)}`} className="chart-line" />
+        <line x1={x(result.fieldMt)} y1="100" x2={x(result.fieldMt)} y2={y(result.normalizedOutputMvPerV)} stroke={markerColor} strokeDasharray="2 3" opacity=".55" />
+        <circle cx={x(result.fieldMt)} cy={y(result.normalizedOutputMvPerV)} r="5" fill={markerColor} />
+        <text x="18" y="109">−{limit} mT</text><text x="151" y="109">0</text><text x="267" y="109">+{limit}</text>
+      </svg>
+    </div>
+  );
+}
+
 function TmrWaveformChart({ result, name }: {
   result: { angleDeg: number; sinBridge: number; cosBridge: number };
   name: string;
@@ -372,9 +562,16 @@ export default function Simulator() {
   const [referenceExample, setReferenceExample] = useState<string | null>(null);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
   const [switchStates, setSwitchStates] = useState<Record<string, boolean>>({});
+  const [dualSwitchStates, setDualSwitchStates] = useState<Record<string, DualHallSwitchState>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
+  const [motionTargets, setMotionTargets] = useState<MagnetTransforms>(() => captureMagnetTransforms(initialMagnets));
+  const [motionSteps, setMotionSteps] = useState(DEFAULT_MOTION_STEPS);
+  const [motionFrame, setMotionFrame] = useState(1);
+  const [motionStarts, setMotionStarts] = useState<MagnetTransforms | null>(null);
+  const [motionPlaying, setMotionPlaying] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const simulationRequest = useRef(0);
 
   const selected = magnets.find((m) => m.id === selectedId) ?? null;
   const selectedSensor = sensors.find((item) => item.id === selectedId) ?? null;
@@ -382,11 +579,17 @@ export default function Simulator() {
   const sensorModel = SENSOR_MODELS[activeSensor?.model ?? "tmag5170-a1"];
   const selectedMaterial = selected ? getMaterial(selected.materialId) : null;
   const selectedGrade = selected ? getGrade(selected.materialId, selected.gradeId) : null;
+  const selectedMotionTarget = selected
+    ? motionTargets[selected.id] ?? { position: selected.position, rotation: selected.rotation }
+    : null;
 
   useEffect(() => {
+    const requestId = ++simulationRequest.current;
     const controller = new AbortController();
+    const busyTimer = window.setTimeout(() => {
+      if (requestId === simulationRequest.current) setBusy(true);
+    }, 0);
     const timer = window.setTimeout(async () => {
-      setBusy(true);
       try {
         const response = await fetch(`${API}/api/simulate`, {
           method: "POST",
@@ -408,6 +611,7 @@ export default function Simulator() {
         });
         if (!response.ok) throw new Error(`Physics service returned ${response.status}`);
         const nextSimulation = await response.json() as Simulation;
+        if (requestId !== simulationRequest.current) return;
         setSimulation(nextSimulation);
         setSwitchStates((current) => {
           let next = current;
@@ -419,17 +623,104 @@ export default function Simulator() {
           });
           return next;
         });
+        setDualSwitchStates((current) => {
+          let next = current;
+          sensors.filter((sensor) => sensor.model === "tmag5133-d5d" || sensor.model === "tmag5134-b5d").forEach((sensor) => {
+            const field = nextSimulation.sensor_fields[sensor.id]?.local;
+            if (!field) return;
+            const previous = current[sensor.id] ?? { positive: false, negative: false };
+            const result = sensor.model === "tmag5133-d5d"
+              ? calculateTmag5133(field, previous)
+              : calculateTmag5134(field, previous);
+            const state = { positive: result.positive.active, negative: result.negative.active };
+            if (state.positive !== previous.positive || state.negative !== previous.negative) {
+              next = { ...next, [sensor.id]: state };
+            }
+          });
+          return next;
+        });
         setError("");
       } catch (cause) {
-        if ((cause as Error).name !== "AbortError") setError("The Magpylib service is not reachable. Start it with start-simulator.ps1.");
+        if ((cause as Error).name !== "AbortError" && requestId === simulationRequest.current) {
+          setError("The Magpylib service is not reachable. Start it with start-simulator.ps1.");
+        }
       } finally {
-        setBusy(false);
+        if (requestId === simulationRequest.current) setBusy(false);
       }
     }, 160);
-    return () => { window.clearTimeout(timer); controller.abort(); };
+    return () => { window.clearTimeout(busyTimer); window.clearTimeout(timer); controller.abort(); };
   }, [magnets, sensors, plane, planeOffset, showLines]);
 
-  const updateMagnet = (id: string, patch: Partial<Magnet>) => setMagnets((items) => items.map((m) => m.id === id ? { ...m, ...patch } : m));
+  useEffect(() => {
+    if (!motionPlaying || !motionStarts || busy || error || motionFrame >= motionSteps) return;
+    const timer = window.setTimeout(() => {
+      const nextFrame = Math.min(motionSteps, motionFrame + 1);
+      setMagnets((items) => magnetsAtMotionFrame(items, motionStarts, motionTargets, nextFrame, motionSteps));
+      setMotionFrame(nextFrame);
+      if (nextFrame >= motionSteps) setMotionPlaying(false);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [busy, error, motionFrame, motionPlaying, motionStarts, motionSteps, motionTargets]);
+
+  const invalidateMotionRun = () => {
+    setMotionPlaying(false);
+    setMotionStarts(null);
+    setMotionFrame(1);
+  };
+
+  const updateMagnet = (id: string, patch: Partial<Magnet>) => {
+    if (patch.position || patch.rotation) invalidateMotionRun();
+    setMagnets((items) => items.map((m) => m.id === id ? { ...m, ...patch } : m));
+  };
+
+  const updateMotionTarget = (id: string, patch: Partial<MagnetTransform>) => {
+    const magnet = magnets.find((item) => item.id === id);
+    if (!magnet) return;
+    setMotionTargets((current) => {
+      const target = current[id] ?? { position: magnet.position, rotation: magnet.rotation };
+      return { ...current, [id]: { ...target, ...patch } };
+    });
+  };
+
+  const showMotionFrame = (frame: number) => {
+    if (!motionStarts) return;
+    const nextFrame = Math.min(motionSteps, Math.max(1, Math.round(frame)));
+    setMotionPlaying(false);
+    setMotionFrame(nextFrame);
+    setMagnets((items) => magnetsAtMotionFrame(items, motionStarts, motionTargets, nextFrame, motionSteps));
+  };
+
+  const updateMotionSteps = (value: number) => {
+    const nextSteps = normalizeMotionSteps(value);
+    setMotionPlaying(false);
+    setMotionSteps(nextSteps);
+    setMotionFrame(1);
+    if (motionStarts) setMagnets((items) => magnetsAtMotionFrame(items, motionStarts, motionTargets, 1, nextSteps));
+  };
+
+  const toggleMotionSimulation = () => {
+    if (motionPlaying) {
+      setMotionPlaying(false);
+      return;
+    }
+    if (motionStarts && motionFrame > 1 && motionFrame < motionSteps) {
+      setMotionPlaying(true);
+      return;
+    }
+    const starts = motionStarts ?? captureMagnetTransforms(magnets);
+    setMotionStarts(starts);
+    setMotionFrame(1);
+    setMagnets((items) => magnetsAtMotionFrame(items, starts, motionTargets, 1, motionSteps));
+    setMotionPlaying(true);
+  };
+
+  const resetMotionSimulation = () => {
+    if (!motionStarts) return;
+    setMotionPlaying(false);
+    setMotionFrame(1);
+    setMagnets((items) => magnetsAtMotionFrame(items, motionStarts, motionTargets, 1, motionSteps));
+  };
+
   const updateMagnetMaterial = (id: string, patch: Partial<MaterialSettings>) => setMagnets((items) => items.map((magnet) => {
     if (magnet.id !== id) return magnet;
     const settings = normalizeMaterialSettings({ ...magnet, ...patch });
@@ -439,7 +730,13 @@ export default function Simulator() {
       remanence: Number(materialRemanence(settings, magnet.remanence).toFixed(3)),
     };
   }));
-  const updateSensor = (id: string, patch: Partial<Sensor>) => setSensors((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item));
+  const updateSensor = (id: string, patch: Partial<Sensor>) => {
+    if (patch.model !== undefined) {
+      setSwitchStates((current) => Object.fromEntries(Object.entries(current).filter(([sensorId]) => sensorId !== id)));
+      setDualSwitchStates((current) => Object.fromEntries(Object.entries(current).filter(([sensorId]) => sensorId !== id)));
+    }
+    setSensors((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item));
+  };
   const addSensor = () => {
     const id = `sensor-${Date.now()}`;
     const index = sensors.length + 1;
@@ -450,6 +747,7 @@ export default function Simulator() {
       rotation: [0, 0, 0],
       model: "tmag5170-a1",
       hallRange: 50,
+      supplyVoltage: 5,
     };
     setSensors((items) => [...items, next]);
     setSelectedId(id);
@@ -468,7 +766,9 @@ export default function Simulator() {
       polarity: 1,
       visible: true,
     };
+    invalidateMotionRun();
     setMagnets((items) => [...items, next]);
+    setMotionTargets((current) => ({ ...current, [id]: { position: [...next.position] as Vec3, rotation: [...next.rotation] as Vec3 } }));
     setSelectedId(id);
   };
 
@@ -476,8 +776,24 @@ export default function Simulator() {
     if (!selected) return;
     const id = `magnet-${crypto.randomUUID()}`;
     const copy = { ...selected, id, name: `${selected.name} copy`, position: selected.position.map((v, i) => v + (i === 0 ? 2 : 0)) as Vec3 };
+    const sourceTarget = motionTargets[selected.id] ?? { position: selected.position, rotation: selected.rotation };
+    invalidateMotionRun();
     setMagnets((items) => [...items, copy]);
+    setMotionTargets((current) => ({
+      ...current,
+      [id]: {
+        position: sourceTarget.position.map((value, index) => value + (index === 0 ? 2 : 0)) as Vec3,
+        rotation: [...sourceTarget.rotation] as Vec3,
+      },
+    }));
     setSelectedId(id);
+  };
+
+  const deleteMagnet = (id: string) => {
+    invalidateMotionRun();
+    setMagnets((items) => items.filter((magnet) => magnet.id !== id));
+    setMotionTargets((current) => Object.fromEntries(Object.entries(current).filter(([magnetId]) => magnetId !== id)));
+    setSelectedId("");
   };
 
   const loadReferenceBenchmark = (id: string) => {
@@ -485,7 +801,9 @@ export default function Simulator() {
     if (!benchmark) return;
     const example = instantiateReferenceBenchmark(benchmark);
     const defaultSample = benchmark.samples[benchmark.defaultSample];
+    invalidateMotionRun();
     setMagnets(example.magnets);
+    setMotionTargets(captureMagnetTransforms(example.magnets));
     setSensors(example.sensors);
     setSelectedId(defaultSample.sensorId ?? benchmark.selectedSensorId);
     setPlane(benchmark.plane);
@@ -499,6 +817,7 @@ export default function Simulator() {
   const setReferenceSweepPosition = (sample: BenchmarkSample) => {
     const benchmark = getReferenceBenchmark(referenceExample);
     if (!benchmark) return;
+    invalidateMotionRun();
     setMagnets((items) => items.map((magnet) => {
       if (magnet.id !== benchmark.movingMagnetId) return magnet;
       const position = [...magnet.position] as Vec3;
@@ -511,7 +830,17 @@ export default function Simulator() {
   const exportProject = () => {
     const benchmark = getReferenceBenchmark(referenceExample);
     const reference = benchmark ? { id: benchmark.id } : undefined;
-    const blob = new Blob([JSON.stringify({ version: 5, magnets, sensors, view: { plane, planeOffset }, ...(reference ? { reference } : {}) }, null, 2)], { type: "application/json" });
+    const projectMagnets = motionStarts
+      ? magnetsAtMotionFrame(magnets, motionStarts, motionTargets, 1, motionSteps)
+      : magnets;
+    const blob = new Blob([JSON.stringify({
+      version: 6,
+      magnets: projectMagnets,
+      sensors,
+      view: { plane, planeOffset },
+      motion: { steps: motionSteps, targets: motionTargets },
+      ...(reference ? { reference } : {}),
+    }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -531,7 +860,7 @@ export default function Simulator() {
         : project.sensor && project.sensorEnabled !== false
           ? [{ id: "sensor-1", name: "Sensor probe 1", ...project.sensor }]
           : [];
-      setMagnets(project.magnets.map((magnet: Partial<Magnet>) => {
+      const importedMagnets = project.magnets.map((magnet: Partial<Magnet>) => {
         const settings = normalizeMaterialSettings(magnet);
         const legacyRemanence = Number.isFinite(magnet.remanence) ? Number(magnet.remanence) : 1200;
         return {
@@ -546,7 +875,13 @@ export default function Simulator() {
           ...settings,
           remanence: Number(materialRemanence(settings, legacyRemanence).toFixed(3)),
         };
-      }));
+      }) as Magnet[];
+      setMagnets(importedMagnets);
+      setMotionTargets(normalizeMotionTargets(importedMagnets, project.motion?.targets));
+      setMotionSteps(normalizeMotionSteps(project.motion?.steps));
+      setMotionStarts(null);
+      setMotionFrame(1);
+      setMotionPlaying(false);
       setSensors(importedSensors.map((sensor: Partial<Sensor> & { id?: string; name?: string }) => {
         const model = normalizeSensorModel(sensor.model);
         return {
@@ -556,11 +891,12 @@ export default function Simulator() {
           rotation: sensor.rotation ?? [0, 0, 0],
           model,
           hallRange: normalizeHallRange(model, sensor.hallRange),
+          supplyVoltage: normalizeDrv5055Supply(sensor.supplyVoltage),
         };
       }));
       setPlane(project.view?.plane ?? "xy");
       setPlaneOffset(project.view?.planeOffset ?? 0);
-      setSelectedId(project.magnets[0]?.id ?? "");
+      setSelectedId(importedMagnets[0]?.id ?? "");
       setReferenceExample(getReferenceBenchmark(project.reference?.id)?.id ?? null);
     } catch { setError("That file is not a valid FluxLab project."); }
     event.target.value = "";
@@ -575,11 +911,25 @@ export default function Simulator() {
   const analogHallResult = activeSensor?.model === "tmag5253"
     ? calculateTmag5253(b, normalizeHallRange("tmag5253", activeSensor.hallRange) as Tmag5253Range)
     : activeSensor?.model === "drv5055-a3"
-      ? calculateDrv5055(b, normalizeHallRange("drv5055-a3", activeSensor.hallRange) as Drv5055Range)
+      ? calculateDrv5055(
+        b,
+        normalizeHallRange("drv5055-a3", activeSensor.hallRange) as Drv5055Range,
+        normalizeDrv5055Supply(activeSensor.supplyVoltage),
+      )
       : null;
   const switchResult = activeSensor?.model === "tmag5231-a1c"
     ? calculateTmag5231(b, switchStates[activeSensor.id] ?? false)
     : null;
+  const dualSwitchResult = activeSensor?.model === "tmag5133-d5d"
+    ? calculateTmag5133(b, dualSwitchStates[activeSensor.id] ?? { positive: false, negative: false })
+    : activeSensor?.model === "tmag5134-b5d"
+      ? calculateTmag5134(b, dualSwitchStates[activeSensor.id] ?? { positive: false, negative: false })
+      : null;
+  const zAxisTmrResult = activeSensor?.model === "tmr2584s"
+    ? calculateTmr2584(b)
+    : activeSensor?.model === "ct130"
+      ? calculateCt130(b)
+      : null;
   const tmrResult = activeSensor?.model === "tad2141" ? calculateTad2141(b) : null;
   const tasResult = activeSensor?.model === "tas8240-baaa"
     ? calculateTas8240(b, activeField?.channel_fields?.map((channel) => channel.local))
@@ -616,6 +966,19 @@ export default function Simulator() {
     : activeBenchmark?.badge === "Geometry"
       ? "Published geometry"
       : "Select a target point";
+  const motionButtonLabel = motionPlaying
+    ? "Pause"
+    : motionStarts && motionFrame > 1 && motionFrame < motionSteps
+      ? "Resume"
+      : motionStarts && motionFrame === motionSteps
+        ? "Replay"
+        : "Simulate";
+  const motionStateLabel = motionPlaying
+    ? busy ? "Solving" : "Running"
+    : motionStarts && motionFrame === motionSteps
+      ? "Complete"
+      : motionStarts && motionFrame > 1 ? "Paused"
+        : motionStarts ? "Ready" : "Set targets";
 
   return (
     <main className="app-shell">
@@ -654,6 +1017,49 @@ export default function Simulator() {
               <button className="secondary-btn" onClick={() => addMagnet("cuboid")}>+ Cuboid</button>
               <button className="secondary-btn" onClick={addSensor}>+ Sensor</button>
             </div>
+          </section>
+
+          <section className="side-section motion-panel">
+            <div className="section-head">
+              <span className="section-title">Motion simulation</span>
+              <span className={`motion-state ${motionPlaying ? "running" : ""}`}>{motionStateLabel}</span>
+            </div>
+            <div className="motion-settings">
+              <div className="field">
+                <label>Frames / steps</label>
+                <EditableNumberInput
+                  ariaLabel="Motion frame count"
+                  min={MIN_MOTION_STEPS}
+                  max={MAX_MOTION_STEPS}
+                  normalize={normalizeMotionSteps}
+                  precision={0}
+                  step={1}
+                  value={motionSteps}
+                  onCommit={updateMotionSteps}
+                />
+              </div>
+              <div className="motion-frame-count"><span>Current frame</span><strong>{motionFrame} / {motionSteps}</strong></div>
+            </div>
+            <input
+              className="motion-scrubber"
+              aria-label="Motion frame"
+              type="range"
+              min="1"
+              max={motionSteps}
+              step="1"
+              value={motionFrame}
+              disabled={!motionStarts}
+              onChange={(event) => showMotionFrame(Number(event.target.value))}
+            />
+            <div className="motion-actions">
+              <button className="primary-btn" disabled={magnets.length === 0} onClick={toggleMotionSimulation}>{motionButtonLabel}</button>
+              <button className="secondary-btn" disabled={!motionStarts} onClick={resetMotionSimulation}>Reset</button>
+            </div>
+            <div className="motion-step-actions">
+              <button className="secondary-btn" disabled={!motionStarts || motionFrame <= 1} onClick={() => showMotionFrame(motionFrame - 1)}>Previous frame</button>
+              <button className="secondary-btn" disabled={!motionStarts || motionFrame >= motionSteps} onClick={() => showMotionFrame(motionFrame + 1)}>Next frame</button>
+            </div>
+            <p className="hint">Frame 1 captures the current magnet transforms. The final frame reaches every end transform, with each frame advancing after its field solve.</p>
           </section>
 
           <section className="side-section benchmark-library">
@@ -726,11 +1132,12 @@ export default function Simulator() {
         <section className="center">
           <div className="viewport">
             <div className="canvas-wrap">
-              <MagneticScene magnets={magnets} sensors={sensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMove={(id, position) => updateMagnet(id, { position })} onRotate={(id, rotation) => updateMagnet(id, { rotation })} transformMode={transformMode} showArrows={showArrows} showLines={showLines} />
+              <MagneticScene magnets={magnets} sensors={sensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMove={(id, position) => updateMagnet(id, { position })} onRotate={(id, rotation) => updateMagnet(id, { rotation })} transformMode={transformMode} transformLocked={motionPlaying} showArrows={showArrows} showLines={showLines} />
             </div>
             <div className="view-toolbar">
-              <button className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
-              <button className={transformMode === "rotate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("rotate")}>Rotate</button>
+              <button disabled={motionPlaying} className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
+              <button disabled={motionPlaying} className={transformMode === "rotate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("rotate")}>Rotate</button>
+              {motionStarts && <span className="motion-viewport-frame">Frame {motionFrame} / {motionSteps}</span>}
             </div>
             {error && <div className="error-banner">{error}</div>}
             <div className="legend">
@@ -802,6 +1209,56 @@ export default function Simulator() {
                     <div className="model-foot">10 Hz A1C option · {round(switchResult.supplyCurrentUa, 1)} µA typical at 3 V · omnipolar local Z sensing.</div>
                   </div>
                   <HallSwitchChart result={switchResult} />
+                </div>
+              )}
+              {dualSwitchResult && (
+                <div className="output-layout">
+                  <div>
+                    <div className="output-summary">
+                      <strong>{dualSwitchResult.positive.logicLevel} / {dualSwitchResult.negative.logicLevel}</strong>
+                      <span>OUT1 +Bx / OUT2 −Bx · active low</span>
+                    </div>
+                    <div className={`operating-badge ${dualSwitchResult.positive.active || dualSwitchResult.negative.active ? "normal" : "magnet-loss"}`}>
+                      {dualSwitchResult.positive.active ? "+Bx channel operated" : dualSwitchResult.negative.active ? "−Bx channel operated" : "Both polarity channels released"}
+                    </div>
+                    <div className="digital-table">
+                      {[dualSwitchResult.positive, dualSwitchResult.negative].map((channel, index) => <div className="digital-row" key={channel.direction}>
+                        <b>OUT{index + 1}</b><span>{channel.direction}</span><span>{channel.active ? "ACTIVE" : "RELEASED"}</span><code>{channel.logicLevel}</code>
+                      </div>)}
+                    </div>
+                    <div className="metric-pairs" style={{ marginTop: 7 }}>
+                      <span>Bx <b>{round(dualSwitchResult.fieldMt, 3)} mT</b></span>
+                      <span>BOP typ. <b>{round(dualSwitchResult.operateMt, 1)} mT</b></span>
+                      <span>BRP typ. <b>{round(dualSwitchResult.releaseMt, 1)} mT</b></span>
+                      <span>Hysteresis <b>{round(dualSwitchResult.hysteresisMt, 1)} mT</b></span>
+                    </div>
+                    <div className="model-foot">{dualSwitchResult.sampleRateHz} Hz option · {round(dualSwitchResult.supplyCurrentUa, 1)} µA typical · only local Bx drives these ideal stateful outputs.</div>
+                  </div>
+                  <DualHallSwitchChart result={dualSwitchResult} name={sensorModel.name} />
+                </div>
+              )}
+              {zAxisTmrResult && (
+                <div className="output-layout">
+                  <div>
+                    <div className="output-summary">
+                      <strong>{round(zAxisTmrResult.normalizedOutputMvPerV, 3)} mV/V</strong>
+                      <span>{round(zAxisTmrResult.differentialOutputMv, 3)} mV differential at the 1 V reference supply</span>
+                    </div>
+                    <div className={`operating-badge ${zAxisTmrResult.fieldState === "linear" ? "normal" : zAxisTmrResult.fieldState === "outside-linear" ? "extended" : zAxisTmrResult.fieldState === "absolute-max" ? "absolute-max" : "outside"}`}>
+                      {zAxisTmrResult.fieldLabel}
+                    </div>
+                    <div className="metric-pairs">
+                      <span>Bz <b>{round(zAxisTmrResult.fieldMt, 3)} mT</b></span>
+                      <span>Transfer Bz <b>{round(zAxisTmrResult.modeledFieldMt, 3)} mT</b></span>
+                      <span>Sensitivity <b>{round(zAxisTmrResult.sensitivityMvPerVPerMt, 2)} mV/V/mT</b></span>
+                      <span>Linear range <b>±{round(zAxisTmrResult.linearRangeMt, 0)} mT</b></span>
+                    </div>
+                    <div className="model-foot">
+                      Local Z-axis differential bridge · hysteresis {zAxisTmrResult.hysteresisLabel}{zAxisTmrResult.nonlinearityPctFs === null ? "" : ` · ${zAxisTmrResult.nonlinearityPctFs}% FS typical nonlinearity`}.
+                    </div>
+                    {zAxisTmrResult.outputClipped && <div className="vertical-warning">The ideal output is clipped at the published model boundary; FluxLab does not extrapolate the bridge transfer beyond it.</div>}
+                  </div>
+                  <ZAxisTmrTransferChart result={zAxisTmrResult} name={sensorModel.name} />
                 </div>
               )}
               {tmrResult && (
@@ -902,16 +1359,35 @@ export default function Simulator() {
                 )}
               </section>
               <section className="side-section">
-                <TripleInput label="Position" value={selected.position} unit="mm" onChange={(position) => updateMagnet(selected.id, { position })} />
-                <TripleInput label="Rotation" value={selected.rotation} unit="°" onChange={(rotation) => updateMagnet(selected.id, { rotation })} />
+                <div className="section-title" style={{ marginBottom: 9 }}>Current / start transform</div>
+                <TripleInput disabled={motionPlaying} label="Position" value={selected.position} unit="mm" onChange={(position) => updateMagnet(selected.id, { position })} />
+                <TripleInput disabled={motionPlaying} label="Rotation" value={selected.rotation} unit="°" onChange={(rotation) => updateMagnet(selected.id, { rotation })} />
               </section>
-              <section className="side-section">
+              {selectedMotionTarget && (
+                <section className="side-section motion-target-section">
+                  <div className="section-head">
+                    <span className="section-title">End transform</span>
+                    <button
+                      className="icon-btn"
+                      disabled={motionPlaying}
+                      onClick={() => setMotionTargets((current) => ({
+                        ...current,
+                        [selected.id]: { position: [...selected.position] as Vec3, rotation: [...selected.rotation] as Vec3 },
+                      }))}
+                    >Use current</button>
+                  </div>
+                  <TripleInput disabled={motionPlaying} label="End position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selected.id, { position })} />
+                  <TripleInput disabled={motionPlaying} label="End rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selected.id, { rotation })} />
+                  <p className="hint">This magnet moves and rotates linearly from its captured start to these values while all other magnets follow their own targets.</p>
+                </section>
+              )}
+              <section className="side-section geometry-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Geometry</div>
                 <div className="field-row">
                   {selected.shape === "cylinder" ? ["Diameter", "Height"].map((label, i) => <div className="field" key={label}><label>{label}</label><div className="field-unit"><input type="number" min=".1" step=".5" value={selected.dimensions[i]} onChange={(e) => { const dimensions = [...selected.dimensions]; dimensions[i] = Number(e.target.value); updateMagnet(selected.id, { dimensions }); }} /><span>mm</span></div></div>) : ["X", "Y", "Z"].map((label, i) => <div className="field" key={label}><label>{label}</label><div className="field-unit"><input type="number" min=".1" step=".5" value={selected.dimensions[i]} onChange={(e) => { const dimensions = [...selected.dimensions]; dimensions[i] = Number(e.target.value); updateMagnet(selected.id, { dimensions }); }} /><span>mm</span></div></div>)}
                 </div>
                 <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}><input type="checkbox" checked={selected.visible} onChange={(e) => updateMagnet(selected.id, { visible: e.target.checked })} /><span className="object-name">Visible and active</span></label>
-                <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => { setMagnets((items) => items.filter((m) => m.id !== selected.id)); setSelectedId(""); }}>Delete magnet</button>
+                <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => deleteMagnet(selected.id)}>Delete magnet</button>
               </section>
             </>
           ) : selectedSensor ? (
@@ -919,16 +1395,19 @@ export default function Simulator() {
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 10 }}>Sensor model</div>
                 <div className="field" style={{ marginBottom: 9 }}><label>Name</label><input value={selectedSensor.name} onChange={(e) => updateSensor(selectedSensor.id, { name: e.target.value })} /></div>
-                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => { const model = e.target.value as SensorModelId; updateSensor(selectedSensor.id, { model, hallRange: defaultHallRange(model) }); }}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
+                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => { const model = e.target.value as SensorModelId; updateSensor(selectedSensor.id, { model, hallRange: defaultHallRange(model), supplyVoltage: normalizeDrv5055Supply(selectedSensor.supplyVoltage) }); }}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
                 <div style={{ marginTop: 10 }}><div className="object-name">{sensorModel.technology}</div><div className="object-meta" style={{ marginTop: 4 }}>{sensorModel.detail}</div></div>
                 {selectedSensor.model === "tmag5170-a1" && <div className="field" style={{ marginTop: 10 }}><label>Magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="25">±25 mT</option><option value="50">±50 mT</option><option value="100">±100 mT</option></select></div>}
                 {selectedSensor.model === "tmag5253" && <div className="field" style={{ marginTop: 10 }}><label>Device option / magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="20">BA1 · ±20 mT</option><option value="40">BA2 · ±40 mT</option><option value="80">BA3 · ±80 mT</option><option value="160">BA4 · ±160 mT</option></select></div>}
-                {selectedSensor.model === "drv5055-a3" && <div className="field" style={{ marginTop: 10 }}><label>Device option / magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="21">A1 · ±21 mT</option><option value="42">A2 · ±42 mT</option><option value="85">A3 · ±85 mT</option><option value="169">A4 · ±169 mT</option></select></div>}
+                {selectedSensor.model === "drv5055-a3" && <>
+                  <div className="field" style={{ marginTop: 10 }}><label>Device option / magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="21">A1 · ±21 mT</option><option value="42">A2 · ±42 mT</option><option value="85">A3 · ±85 mT</option><option value="169">A4 · ±169 mT</option></select></div>
+                  <div className="field" style={{ marginTop: 10 }}><label>Supply voltage</label><select aria-label="Supply voltage" value={normalizeDrv5055Supply(selectedSensor.supplyVoltage)} onChange={(e) => updateSensor(selectedSensor.id, { supplyVoltage: Number(e.target.value) as Drv5055SupplyV })}><option value="3.3">3.3 V</option><option value="5">5 V</option></select></div>
+                </>}
                 <div style={{ marginTop: 8 }}><a className="datasheet-link" href={sensorModel.source} target="_blank" rel="noreferrer">Open source datasheet ↗</a></div>
               </section>
               <section className="side-section">
-                <TripleInput label="Package center position" value={selectedSensor.position} unit="mm" onChange={(position) => updateSensor(selectedSensor.id, { position })} />
-                <TripleInput label="Package rotation" value={selectedSensor.rotation} unit="°" onChange={(rotation) => updateSensor(selectedSensor.id, { rotation })} />
+                <TripleInput disabled={motionPlaying} label="Package center position" value={selectedSensor.position} unit="mm" onChange={(position) => updateSensor(selectedSensor.id, { position })} />
+                <TripleInput disabled={motionPlaying} label="Package rotation" value={selectedSensor.rotation} unit="°" onChange={(rotation) => updateSensor(selectedSensor.id, { rotation })} />
               </section>
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Mechanical model</div>
@@ -940,8 +1419,11 @@ export default function Simulator() {
                 <p className="hint">Each gold point in 3D is a physical field observer. Package rotation changes its world position and how the global field resolves onto local axes.</p>
                 {selectedSensor.model === "tmag5170-a1" && <p className="hint">Codes model fast 12-bit conversion stored in the upper 12 bits of the signed 16-bit result register. Datasheet sensitivity error, offset, noise, temperature drift, and timing are reported limits, not injected as random error.</p>}
                 {selectedSensor.model === "tmag5253" && <p className="hint">The ideal 3.3 V ratiometric transfer uses local Bz and the selected BA sensitivity. Output headroom is limited to 0.2 V through VCC − 0.2 V. Duty-cycle timing and errors are reported, not dynamically injected.</p>}
-                {selectedSensor.model === "drv5055-a3" && <p className="hint">The ideal 5 V ratiometric transfer uses local Bz and the selected A-option sensitivity. Output headroom is limited to 0.2 V through VCC − 0.2 V.</p>}
+                {selectedSensor.model === "drv5055-a3" && <p className="hint">The ideal {normalizeDrv5055Supply(selectedSensor.supplyVoltage)} V ratiometric transfer uses local Bz and scales the selected A-option sensitivity with VCC. Output headroom is limited to 0.2 V through VCC − 0.2 V.</p>}
                 {selectedSensor.model === "tmag5231-a1c" && <p className="hint">The A1C model applies typical omnipolar |Bz| operate and release thresholds with stateful hysteresis and an active-low push-pull output.</p>}
+                {(selectedSensor.model === "tmag5133-d5d" || selectedSensor.model === "tmag5134-b5d") && <p className="hint">The X1LGA package is aligned so its documented in-plane sensitive direction is local X. OUT1 responds to +Bx and OUT2 to −Bx using the selected orderable part’s typical operate and release thresholds with stateful hysteresis. Sampling delay and threshold tolerance are reported specifications, not randomized.</p>}
+                {selectedSensor.model === "tmr2584s" && <p className="hint">The ideal full-bridge model uses only local Bz and the datasheet’s signed −0.5 mV/V/G sensitivity. The transfer is qualified through ±20 mT, shown separately from the ±30 mT typical saturation field and ±400 mT absolute maximum.</p>}
+                {selectedSensor.model === "ct130" && <p className="hint">The ideal full-bridge model uses only local Bz and the short-form datasheet’s 0.08 mV/V/G sensitivity magnitude. Because that public sheet does not define output polarity, FluxLab uses the explicit convention +Bz → positive Vdiff. The model clips at ±150 mT because Allegro does not disclose a saturation or absolute-maximum field there.</p>}
                 {selectedSensor.model === "tad2141" && <p className="hint">Angle and ideal internal bridge values use atan2(By, Bx). The ±0.2° normal-range or ±0.7° extended-range limit is reported, not injected as random error.</p>}
                 {selectedSensor.model === "tas8240-baaa" && <p className="hint">Magpylib samples both physical dies. Bridge 1 (COS1) and bridge 2 (SIN2) use site 1; bridge 3 (COS3) and bridge 4 (SIN4) use site 2. Together they form two redundant angle pairs, and the package readout is their vector-field mean.</p>}
                 <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 10 }} onClick={() => { setSensors((items) => items.filter((item) => item.id !== selectedSensor.id)); setSelectedId(""); }}>Delete sensor</button>

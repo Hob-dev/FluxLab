@@ -1,8 +1,41 @@
 from unittest import TestCase
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
-from backend.main import Magnet, Sensor, SimulationRequest, simulate
+from backend.main import Magnet, Sensor, SimulationRequest, field_line_seed_points, simulate
+
+
+class FieldLineSeedTests(TestCase):
+    def test_seed_budget_is_distributed_across_four_visible_magnets(self):
+        magnets = [
+            Magnet(
+                id=f"magnet-{index}",
+                name=f"magnet {index}",
+                shape="cylinder",
+                position=position,
+                rotation=rotation,
+                dimensions=[2, 1.5],
+            )
+            for index, (position, rotation) in enumerate(
+                (
+                    ([7.75, 0, 1], [0, 90, 0]),
+                    ([-7.75, 0, 1], [0, -90, 0]),
+                    ([0, -7.75, 1], [90, 0, 0]),
+                    ([0, 7.75, 1], [-90, 0, 0]),
+                ),
+                start=1,
+            )
+        ]
+
+        seeds = field_line_seed_points(magnets)
+
+        self.assertEqual(seeds.shape, (24, 3))
+        for index, magnet in enumerate(magnets):
+            group = seeds[index * 6:(index + 1) * 6]
+            rotation = Rotation.from_euler("xyz", magnet.rotation, degrees=True)
+            expected_center = np.asarray(magnet.position) + rotation.apply([0, 0, magnet.dimensions[-1] * 0.6])
+            np.testing.assert_allclose(np.mean(group, axis=0), expected_center, atol=1e-10)
 
 
 class SensorSamplingTests(TestCase):

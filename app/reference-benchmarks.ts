@@ -1,4 +1,4 @@
-import { HallRange, SensorModelId } from "./sensor-models";
+import { Drv5055SupplyV, HallRange, SensorModelId } from "./sensor-models";
 import {
   MagnetMaterialId,
   materialRemanence,
@@ -32,6 +32,7 @@ export type Sensor = {
   rotation: Vec3;
   model: SensorModelId;
   hallRange: HallRange;
+  supplyVoltage?: Drv5055SupplyV;
 };
 
 export type BenchmarkSample = {
@@ -269,6 +270,7 @@ const tiDrv5055SlideBy: ReferenceBenchmark = {
     rotation: [0, 0, 0],
     model: "drv5055-a3",
     hallRange: 85,
+    supplyVoltage: 5,
   }],
   selectedSensorId: "ti-drv5055-slide-sensor",
   movingMagnetId: "ti-drv5055-slide-magnet",

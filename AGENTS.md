@@ -24,6 +24,8 @@ The Python service is authoritative for magnetic-field values. The frontend conv
 ├── app/
 │   ├── simulator.tsx          # Main client UI, scene state, 3D rendering, sensor panels
 │   ├── reference-benchmarks.ts # Benchmark geometry, provenance, and sweep definitions
+│   ├── motion-simulation.ts   # Multi-magnet frame interpolation and motion normalization
+│   ├── motion-simulation.test.ts # Node tests for concurrent start/end transforms
 │   ├── magnet-materials.ts    # Manufacturer magnet grades and temperature/remanence model
 │   ├── magnet-materials.test.ts # Node tests for catalog integrity and temperature math
 │   ├── sensor-models.ts       # Datasheet definitions and deterministic transfer functions
@@ -139,6 +141,8 @@ Changing these limits can make live editing noticeably slower. Measure response 
 
 `app/simulator.tsx` contains the main product UI. Reusable benchmark definitions and scene records live in `app/reference-benchmarks.ts`.
 
+`app/motion-simulation.ts` owns deterministic multi-magnet motion interpolation. A run captures every magnet's current position and XYZ Euler rotation as frame 1, then linearly interpolates all magnets to their independent end transforms; the final requested frame reaches every target exactly. Playback advances only after the current Magpylib solve completes, so the field visualization and sensor readouts correspond to the visible frame. Sensors remain stationary observers. Project motion data is UI state and does not change the backend API schema.
+
 - `magnets` and `sensors` are independent arrays.
 - Object IDs identify list items, selected objects, API results, and saved project records.
 - Selecting a sensor changes the bottom readout to that sensor. If no sensor is selected, the first sensor is used. If none exist, the readout shows dashes.
@@ -155,16 +159,20 @@ Br(T) = Br(20 °C) × [1 + (alphaBr / 100) × (T - 20 °C)]
 
 The calculated millitesla value is stored in each magnet's `remanence` field and is the polarization sent to Magpylib. This is a reversible linear temperature correction only. HcB, HcJ, and maximum working temperature are reported to the user, but they do not alter the field because FluxLab has no load-line, nonlinear material, hysteresis, or irreversible-demagnetization solver. Keep that distinction explicit when adding grades.
 
-`app/sensor-models.ts` contains the six currently qualified part models:
+`app/sensor-models.ts` contains the ten currently qualified part models:
 
 - TI TMAG5170 A1: three-axis Hall field model; selectable ±25/±50/±100 mT range; signed fast-mode 12-bit codes stored in the upper bits of a 16-bit two's-complement result; DGK VSSOP-8 body/lead envelope; and the datasheet Hall-center location.
 - TI TMAG5253 BA: low-power Z-axis linear Hall model; 3.3 V ratiometric output; selectable BA1/BA2/BA3/BA4 ±20/±40/±80/±160 mT ranges; output headroom; and the centered X2SON-4 Hall-element depth.
 - TI TMAG5231 A1C: low-power omnipolar Z-axis Hall switch; typical 1.8 mT operate and 1.2 mT release thresholds; stateful hysteresis; active-low push-pull output; 10 Hz/1.3 µA operating point; and the SOT-23 Hall-element depth.
-- TI DRV5055 A3 family model: Z-axis ratiometric linear Hall output; selectable A1/A2/A3/A4 range and sensitivity options; 5 V transfer and output headroom; 20 kHz bandwidth; and the SOT-23 Hall-element depth.
+- TI TMAG5133 D5D: dual-unipolar in-plane Hall switch; independent active-low +Bx and −Bx outputs; typical 3.0 mT operate and 2.2 mT release thresholds; 20 Hz/1.8 µA operation; X1LGA-4 envelope; and the published Hall-element position.
+- TI TMAG5134 B5D: concentrator-assisted dual-unipolar in-plane Hall switch; independent active-low +Bx and −Bx outputs; typical 1.3 mT operate and 0.9 mT release thresholds; 20 Hz/1.4 µA operation; X1LGA-4 envelope; and the published Hall-element position.
+- TI DRV5055 A3 family model: Z-axis ratiometric linear Hall output; selectable A1/A2/A3/A4 range and sensitivity options; selectable 3.3 V or 5 V transfer with supply-scaled quiescent voltage, sensitivity, and output headroom; 20 kHz bandwidth; and the SOT-23 Hall-element depth.
+- MDT TMR2584S: Z-axis full-bridge TMR model; signed −0.5 mV/V/G differential sensitivity; ±20 mT linearity range; ±30 mT typical saturation field; ±400 mT absolute maximum; SOT23-5 envelope; and a documented package-center sensing assumption because no numeric active-depth offset is published.
+- Allegro CT130: Z-axis full-bridge TMR model; 0.08 mV/V/G differential sensitivity magnitude; ±150 mT public operating range; 0.8 mm × 0.5 mm × 0.25 mm WLFOP envelope; and the published 0.175 mm active-area depth. The public short-form sheet does not define output polarity, so FluxLab explicitly assumes +Bz produces positive Vdiff.
 - TDK TAD2141-BIDB: two-axis TMR angle model; 12-bit encoder result; ideal internal sine/cosine bridge diagnostics; 20–80 mT normal, 80–120 mT extended, and 200 mT absolute-maximum checks; and the TSSOP-16 package envelope.
 - TDK TAS8240-BAAA: redundant analog two-axis TMR model; two sensing sites separated by 0.85 mm; four Wheatstone bridge outputs arranged as two SIN/COS pairs; 1.5 Vp-p ideal output; field qualification and angle-error reporting; and a TSSOP-16 package envelope.
 
-The TAD2141 datasheet does not specify die-center depth, so FluxLab documents and uses the package geometric center. TAS8240 is sampled at both published physical sites; bridges 1/2 use site 1 and bridges 3/4 use site 2. TDK operating-field tables assume an in-plane field; a nonzero Bz is reported as unqualified rather than assigned an invented tolerance. Datasheet error, noise, temperature, and timing values are not randomized into the outputs.
+The TAD2141 and TMR2584S datasheets do not specify a numeric die-center depth, so FluxLab documents and uses the package geometric center. TAS8240 is sampled at both published physical sites; bridges 1/2 use site 1 and bridges 3/4 use site 2. TDK operating-field tables assume an in-plane field; a nonzero Bz is reported as unqualified rather than assigned an invented tolerance. The CT130 public sheet does not disclose a saturation or absolute-maximum field, so its ideal transfer clips at the published ±150 mT operating boundary without claiming that the physical bridge saturates there. Datasheet error, noise, temperature, and timing values are not randomized into the outputs.
 
 These are deterministic transfer-function models, not semiconductor, magnetic tunnel junction, amplifier-noise, or Monte Carlo simulations. When adding a real part:
 
@@ -197,13 +205,14 @@ If the request or response schema changes, update the Pydantic models in `backen
 
 ## Project JSON format
 
-The current saved format is version 5 and contains:
+The current saved format is version 6 and contains:
 
 - `magnets`: array of magnet records
 - `sensors`: array of independently configured probes
 - `view`: field-plane choice and offset
+- `motion`: shared frame count plus a target position and rotation keyed by magnet ID
 
-Each magnet stores `materialId`, `gradeId`, `remanenceBand`, `temperatureC`, and the calculated `remanence`. Each sensor stores its selected datasheet model and, where applicable, its device range option. The importer intentionally accepts older single-`sensor` files, version-2/3/4 arrays, and former generic Hall/TMR IDs. It validates range values against the selected part and restores a model-appropriate default when an older setting is incompatible. Magnets without material metadata are imported as `custom`, preserving their exact old remanence instead of silently assigning a grade. Preserve these migrations when evolving the file format, or add an explicit migration function.
+Each magnet stores `materialId`, `gradeId`, `remanenceBand`, `temperatureC`, and the calculated `remanence`. Each sensor stores its selected datasheet model and, where applicable, its device range option. Version-6 files also store motion targets separately from the magnet's current transform so frame 1 and the configured final frame remain distinct. The importer intentionally accepts older single-`sensor` files, version-2/3/4/5 arrays, and former generic Hall/TMR IDs. Older projects receive motion targets equal to their imported magnet transforms. It validates range values against the selected part and restores a model-appropriate default when an older setting is incompatible. Magnets without material metadata are imported as `custom`, preserving their exact old remanence instead of silently assigning a grade. Preserve these migrations when evolving the file format, or add an explicit migration function.
 
 Reference examples may add a top-level `reference.id`. The optional metadata restores the matching benchmark comparison panel when a reference project is saved and reopened; ordinary projects omit it.
 
@@ -227,7 +236,7 @@ npm test
 Invoke-RestMethod http://127.0.0.1:8000/api/health
 ```
 
-`npm test` runs the focused Node magnet-material and sensor-transfer tests plus the production build. The Python command covers accepted magnet material metadata, rotated sensing offsets, field changes at displaced observers, and multi-site aggregation. For physics changes, also verify at least:
+`npm test` runs the focused Node magnet-material, sensor-transfer, and motion-interpolation tests plus the production build. The Python command covers accepted magnet material metadata, rotated sensing offsets, field changes at displaced observers, and multi-site aggregation. For physics changes, also verify at least:
 
 - one magnet gives a finite field with the expected sign on its axis;
 - two identical colocated sources give twice the field;

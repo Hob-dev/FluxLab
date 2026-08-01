@@ -102,20 +102,34 @@ def plane_points(plane: str, offset: float, span: float, resolution: int):
     return pts
 
 
+def field_line_seed_points(magnets: list[Magnet]) -> np.ndarray:
+    active_magnets = [magnet for magnet in magnets if magnet.visible][:5]
+    if not active_magnets:
+        return np.empty((0, 3), dtype=float)
+
+    seed_budget = min(24, 8 * len(active_magnets))
+    seeds_per_magnet, extra_seeds = divmod(seed_budget, len(active_magnets))
+    seeds = []
+    for index, magnet in enumerate(active_magnets):
+        seed_count = seeds_per_magnet + (1 if index < extra_seeds else 0)
+        radius = (magnet.dimensions[0] if magnet.shape == "cylinder" else max(magnet.dimensions[:2])) * 0.7
+        rot = Rotation.from_euler("xyz", magnet.rotation, degrees=True)
+        for angle in np.linspace(0, 2 * pi, seed_count, endpoint=False):
+            local = np.array([radius * cos(angle), radius * sin(angle), magnet.dimensions[-1] * 0.6])
+            seeds.append(np.asarray(magnet.position) + rot.apply(local))
+    return np.asarray(seeds, dtype=float)
+
+
 def trace_lines(sources, magnets: list[Magnet], span: float):
     if not sources:
         return []
-    seeds = []
-    for magnet in [m for m in magnets if m.visible][:5]:
-        radius = (magnet.dimensions[0] if magnet.shape == "cylinder" else max(magnet.dimensions[:2])) * 0.7
-        rot = Rotation.from_euler("xyz", magnet.rotation, degrees=True)
-        for angle in np.linspace(0, 2 * pi, 8, endpoint=False):
-            local = np.array([radius * cos(angle), radius * sin(angle), magnet.dimensions[-1] * 0.6])
-            seeds.append(np.asarray(magnet.position) + rot.apply(local))
+
+    seed_array = field_line_seed_points(magnets)
+    if len(seed_array) == 0:
+        return []
 
     bound = max(20.0, span * 1.15)
     step = max(0.22, span / 75)
-    seed_array = np.asarray(seeds[:24], dtype=float)
     direction_paths = []
     for direction in (-1.0, 1.0):
         points = seed_array.copy()

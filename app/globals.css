@@ -31,6 +31,7 @@ button { cursor: pointer; }
 .icon-btn, .secondary-btn, .primary-btn { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 9px; padding: 8px 11px; font-size: 13px; font-weight: 500; }
 .primary-btn { background: var(--green); border-color: var(--green); color: white; }
 .danger-btn { color: #a33b32; }
+.icon-btn:disabled, .secondary-btn:disabled, .primary-btn:disabled { cursor: not-allowed; opacity: .48; }
 
 .workspace { display: grid; grid-template-columns: 245px minmax(0,1fr) 300px; min-height: 0; height: calc(100vh - 58px); overflow: hidden; }
 .sidebar { background: var(--panel); min-height: 0; overflow: auto; }
@@ -48,6 +49,23 @@ button { cursor: pointer; }
 .visible-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
 .add-row { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .add-row button { padding: 8px 4px; }
+.motion-panel { background: #f4f7f3; }
+.motion-panel .section-head { margin-bottom: 9px; }
+.motion-state { padding: 3px 6px; border-radius: 999px; background: #e7e7df; color: var(--muted); font-size: 8px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+.motion-state.running { background: var(--mint); color: var(--green-dark); }
+.motion-settings { display: grid; grid-template-columns: 86px 1fr; gap: 10px; align-items: end; }
+.motion-frame-count { min-height: 34px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+.motion-frame-count span { color: var(--muted); font-size: 9px; }
+.motion-frame-count strong { font: 600 11px var(--font-geist-mono); white-space: nowrap; }
+.motion-scrubber { width: 100%; margin: 10px 0 8px; accent-color: var(--green); }
+.motion-scrubber:disabled { opacity: .38; }
+.motion-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.motion-step-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 7px; }
+.motion-step-actions button { padding: 6px 4px; font-size: 10px; }
+.motion-panel .hint { margin: 8px 0 0; font-size: 9px; }
+.motion-target-section { background: #f4f7f3; }
+.motion-target-section .section-head { margin-bottom: 9px; }
+.motion-target-section .hint { margin: 4px 0 0; font-size: 9px; }
 .reference-loader { width: 100%; margin-top: 8px; border: 1px solid #a9cbbd; border-radius: 8px; padding: 9px 30px 9px 9px; background: var(--panel); color: var(--green-dark); font-size: 11px; font-weight: 500; }
 .reference-loader:focus { outline: 2px solid #9ccbb9; border-color: var(--green); }
 .benchmark-library .hint { margin: 7px 0 0; font-size: 9px; }
@@ -69,6 +87,7 @@ button { cursor: pointer; }
 .canvas-wrap { position: absolute; inset: 0; }
 .view-toolbar { position: absolute; left: 14px; top: 14px; display: flex; gap: 6px; z-index: 3; }
 .view-toolbar button { background: rgba(251,250,246,.92); backdrop-filter: blur(8px); }
+.motion-viewport-frame { display: inline-flex; align-items: center; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; background: rgba(251,250,246,.92); color: var(--green-dark); font: 600 11px var(--font-geist-mono); backdrop-filter: blur(8px); }
 .legend { position: absolute; bottom: 13px; left: 14px; z-index: 3; background: rgba(251,250,246,.9); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; display: flex; gap: 12px; font-size: 11px; color: var(--muted); }
 .legend-item { display: flex; align-items: center; gap: 5px; }
 .swatch { width: 12px; height: 3px; border-radius: 2px; }
@@ -120,6 +139,7 @@ button { cursor: pointer; }
 .field label { display: block; color: var(--muted); font-size: 10px; margin-bottom: 4px; font-weight: 500; }
 .field input, .field select { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 7px; padding: 7px 7px; background: white; color: var(--ink); font-size: 12px; }
 .field input:focus, .field select:focus { outline: 2px solid #9ccbb9; border-color: var(--green); }
+.field input:disabled, .field select:disabled { cursor: not-allowed; background: #efefe9; color: var(--muted); }
 .field-unit { position: relative; }
 .field-unit input { padding-right: 28px; }
 .field-unit span { position: absolute; right: 7px; top: 8px; color: var(--muted); font-size: 10px; pointer-events: none; }

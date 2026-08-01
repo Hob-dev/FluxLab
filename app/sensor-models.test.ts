@@ -2,12 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  calculateCt130,
   calculateDrv5055,
   calculateTad2141,
   calculateTas8240,
+  calculateTmag5133,
+  calculateTmag5134,
   calculateTmag5231,
   calculateTmag5253,
   calculateTmag5170,
+  calculateTmr2584,
+  normalizeDrv5055Supply,
   normalizeHallRange,
   normalizeSensorModel,
   SENSOR_MODELS,
@@ -71,6 +76,18 @@ test("DRV5055 A3 models its 5 V ratiometric Z-axis transfer", () => {
   assert.equal(result.sensitivityMvPerMt, 25);
 });
 
+test("DRV5055 scales its midpoint, sensitivity, and output at 3.3 V", () => {
+  const result = calculateDrv5055([20, 20, 20], 85, 3.3);
+
+  assert.equal(result.supplyV, 3.3);
+  assert.equal(result.quiescentV, 1.65);
+  assert.equal(result.sensitivityMvPerMt, 16.5);
+  assert.ok(Math.abs(result.outputV - 1.98) < 1e-12);
+  assert.ok(Math.abs(result.outputRatio - 0.6) < 1e-12);
+  assert.ok(Math.abs(calculateDrv5055([0, 0, 1000], 85, 3.3).outputV - 3.1) < 1e-12);
+  assert.equal(calculateDrv5055([0, 0, -1000], 85, 3.3).outputV, 0.2);
+});
+
 test("TMAG5231 A1C preserves switch state inside the hysteresis band", () => {
   const operated = calculateTmag5231([0, 0, 2], false);
   const held = calculateTmag5231([0, 0, 1.5], operated.active);
@@ -80,6 +97,58 @@ test("TMAG5231 A1C preserves switch state inside the hysteresis band", () => {
   assert.equal(held.active, true);
   assert.equal(released.active, false);
   assert.equal(operated.outputV, 0.1);
+});
+
+test("TMAG5133 and TMAG5134 use local Bx with independent polarity hysteresis", () => {
+  const operated = calculateTmag5133([3.2, 100, 100]);
+  const held = calculateTmag5133([2.5, 100, 100], {
+    positive: operated.positive.active,
+    negative: operated.negative.active,
+  });
+  const released = calculateTmag5133([2.1, 100, 100], {
+    positive: held.positive.active,
+    negative: held.negative.active,
+  });
+
+  assert.equal(operated.positive.active, true);
+  assert.equal(operated.positive.logicLevel, "LOW");
+  assert.equal(operated.negative.active, false);
+  assert.equal(held.positive.active, true);
+  assert.equal(released.positive.active, false);
+
+  const highSensitivity = calculateTmag5134([-1.4, 500, 500]);
+  assert.equal(highSensitivity.negative.active, true);
+  assert.equal(highSensitivity.positive.active, false);
+  assert.equal(highSensitivity.operateMt, 1.3);
+  assert.equal(highSensitivity.releaseMt, 0.9);
+});
+
+test("Z-axis TMR bridges apply signed datasheet sensitivity and published boundaries", () => {
+  const mdt = calculateTmr2584([500, -500, 10]);
+  assert.equal(mdt.normalizedOutputMvPerV, -50);
+  assert.equal(mdt.fieldState, "linear");
+  assert.equal(calculateTmr2584([0, 0, 25]).fieldState, "outside-linear");
+
+  const saturated = calculateTmr2584([0, 0, 31]);
+  assert.equal(saturated.fieldState, "saturated");
+  assert.equal(saturated.modeledFieldMt, 30);
+  assert.equal(saturated.normalizedOutputMvPerV, -150);
+  assert.equal(saturated.outputClipped, true);
+  assert.equal(calculateTmr2584([0, 0, 401]).fieldState, "absolute-max");
+
+  const allegro = calculateCt130([1000, -1000, 100]);
+  assert.equal(allegro.normalizedOutputMvPerV, 80);
+  assert.equal(allegro.fieldState, "linear");
+  const beyondPublished = calculateCt130([0, 0, 151]);
+  assert.equal(beyondPublished.fieldState, "outside-published");
+  assert.equal(beyondPublished.modeledFieldMt, 150);
+  assert.equal(beyondPublished.normalizedOutputMvPerV, 120);
+});
+
+test("new X-axis Hall and Z-axis TMR packages expose datasheet sensing locations", () => {
+  assert.deepEqual(SENSOR_MODELS["tmag5133-d5d"].sensingOffsetMm, [-0.013, -0.025, -0.025]);
+  assert.deepEqual(SENSOR_MODELS["tmag5134-b5d"].sensingOffsetMm, [-0.013, -0.025, -0.025]);
+  assert.deepEqual(SENSOR_MODELS.ct130.sensingOffsetMm, [0, 0, -0.05]);
 });
 
 test("TAS8240 exposes both physical sensing sites and four bridge outputs", () => {
@@ -101,7 +170,14 @@ test("TAS8240 exposes both physical sensing sites and four bridge outputs", () =
 test("sensor project migration recognizes new models and restores valid default ranges", () => {
   assert.equal(normalizeSensorModel("tmag5253"), "tmag5253");
   assert.equal(normalizeSensorModel("tas8240-baaa"), "tas8240-baaa");
+  assert.equal(normalizeSensorModel("tmag5133-d5d"), "tmag5133-d5d");
+  assert.equal(normalizeSensorModel("tmag5134-b5d"), "tmag5134-b5d");
+  assert.equal(normalizeSensorModel("tmr2584s"), "tmr2584s");
+  assert.equal(normalizeSensorModel("ct130"), "ct130");
   assert.equal(normalizeHallRange("tmag5253", 40), 40);
   assert.equal(normalizeHallRange("tmag5253", 50), 80);
   assert.equal(normalizeHallRange("drv5055-a3", 50), 85);
+  assert.equal(normalizeDrv5055Supply(3.3), 3.3);
+  assert.equal(normalizeDrv5055Supply(5), 5);
+  assert.equal(normalizeDrv5055Supply(undefined), 5);
 });

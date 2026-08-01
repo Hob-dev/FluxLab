@@ -9,16 +9,20 @@ FluxLab is a local, interactive multi-magnet simulator for Hall-effect and TMR s
 - Manufacturer grade selection for sintered NdFeB, SmCo, bonded NdFeB, AlNiCo, ceramic, and rubber/flexible magnets
 - Low/average/high grade remanence plus reversible temperature correction from a 20 °C baseline
 - Direct move and rotate handles in the XYZ scene
+- Multi-magnet motion runs with per-magnet end position/rotation, a shared frame count, pause/resume/replay, and manual frame stepping
 - Combined 3D field lines and XY/XZ/YZ vector planes
 - Multiple independently movable and rotatable sensor probes with local X/Y/Z readouts
 - TI TMAG5170 A1 signed 12-bit Hall model with selectable ±25/±50/±100 mT range
 - TI TMAG5253 BA low-power Z-axis linear Hall model with four ratiometric range options
 - TI TMAG5231 A1C low-power SOT-23 omnipolar Hall switch with stateful hysteresis
-- TI DRV5055 A3 SOT-23 Z-axis linear Hall model with selectable sensitivity/range
+- TI TMAG5133 D5D and TMAG5134 B5D in-plane X-axis Hall switches with independent +Bx/−Bx outputs and stateful hysteresis
+- TI DRV5055 A3 SOT-23 Z-axis linear Hall model with selectable sensitivity/range and 3.3 V or 5 V ratiometric supply
+- MDT TMR2584S Z-axis differential TMR bridge with separate ±20 mT linear, ±30 mT saturation, and ±400 mT absolute-maximum regions
+- Allegro CT130 wide-range Z-axis differential TMR bridge with a ±150 mT operating range and WLFOP active-area depth
 - TDK TAD2141-BIDB 12-bit TMR angle model with normal, extended, and invalid field regions
 - TDK TAS8240-BAAA redundant analog TMR angle model with two physical sensing sites and four bridge outputs
 - Datasheet package envelopes, pin/pad spans, local axes, and single- or multi-site sensing-center sampling
-- Live digital Hall, analog Hall, Hall-switch hysteresis, and TMR sine/cosine diagnostic graphs
+- Live digital Hall, analog Hall, Hall-switch hysteresis, linear TMR bridge, and TMR sine/cosine diagnostic graphs
 - A four-case reference benchmark library with direct, geometry-only, and fitted comparisons
 - Save and open FluxLab project JSON files
 
@@ -51,6 +55,7 @@ The Hall and TMR outputs are deterministic system-level transfer models based on
 
 ## Main files
 
+- `app/motion-simulation.ts` — multi-magnet transform capture, frame interpolation, and project-data normalization
 - `app/simulator.tsx` — interactive application, 3D scene, and sensor output panels
 - `app/reference-benchmarks.ts` — benchmark catalog, scene geometry, sweep points, and provenance labels
 - `app/magnet-materials.ts` — manufacturer grade catalog and temperature/remanence calculations

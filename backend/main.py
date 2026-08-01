@@ -7,8 +7,10 @@ import magpylib as magpy
 import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from scipy.spatial.transform import Rotation
+
+from backend.material_solver import material_scene_key, solve_soft_materials
 
 
 class Magnet(BaseModel):
@@ -36,14 +38,41 @@ class Sensor(BaseModel):
     sensing_offsets: list[list[float]] | None = None
 
 
+class SoftMagneticBody(BaseModel):
+    id: str
+    name: str
+    shape: Literal["plate"] = "plate"
+    position: list[float] = Field(min_length=3, max_length=3)
+    rotation: list[float] = Field(min_length=3, max_length=3)
+    dimensions: list[float] = Field(min_length=3, max_length=3)
+    materialId: str
+    relativePermeability: float = Field(ge=1)
+    saturationReferenceT: float = Field(gt=0)
+    coercivityAm: float = Field(default=0, ge=0)
+    referenceTemperatureC: float = 20
+    sourceName: str = ""
+    sourceUrl: str = ""
+    notes: str = ""
+    visible: bool = True
+
+    @field_validator("dimensions")
+    @classmethod
+    def dimensions_must_be_positive(cls, value: list[float]):
+        if any(dimension <= 0 for dimension in value):
+            raise ValueError("Soft magnetic plate dimensions must be positive")
+        return value
+
+
 class SimulationRequest(BaseModel):
     magnets: list[Magnet]
+    soft_bodies: list[SoftMagneticBody] = Field(default_factory=list)
     sensors: list[Sensor] = Field(default_factory=list)
     plane: Literal["xy", "xz", "yz"] = "xy"
     plane_offset: float = 0.0
     span: float = 24.0
     resolution: int = Field(default=13, ge=7, le=25)
     field_lines: bool = True
+    material_quality: Literal["preview", "refined"] = "preview"
 
 
 app = FastAPI(title="FluxLab Magpylib API", version="0.1.0")
@@ -169,7 +198,20 @@ def health():
 
 @app.post("/api/simulate")
 def simulate(request: SimulationRequest):
-    sources = build_sources(request.magnets)
+    permanent_sources = build_sources(request.magnets)
+    soft_payload = [body.model_dump() for body in request.soft_bodies]
+    cache_key = material_scene_key({
+        "magnets": [magnet.model_dump() for magnet in request.magnets if magnet.visible],
+        "soft_bodies": [body for body in soft_payload if body["visible"]],
+        "quality": request.material_quality,
+    })
+    material_solution = solve_soft_materials(
+        permanent_sources,
+        soft_payload,
+        request.material_quality,
+        cache_key,
+    )
+    sources = list(material_solution.sources)
     sensor_fields = {}
     if request.sensors:
         sensor_positions: list[np.ndarray] = []
@@ -222,4 +264,6 @@ def simulate(request: SimulationRequest):
         },
         "lines": trace_lines(sources, request.magnets, request.span) if request.field_lines else [],
         "engine": f"Magpylib {magpy.__version__}",
+        "soft_material_results": list(material_solution.body_results),
+        "material_solver": material_solution.solver,
     }

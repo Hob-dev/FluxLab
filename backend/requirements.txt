@@ -1,3 +1,4 @@
 magpylib==5.2.3
+magpylib-material-response==0.4.0
 fastapi==0.139.0
 uvicorn[standard]==0.51.0

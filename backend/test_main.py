@@ -3,7 +3,10 @@ from unittest import TestCase
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from backend.main import Magnet, Sensor, SimulationRequest, field_line_seed_points, simulate
+from pydantic import ValidationError
+
+from backend.main import Magnet, Sensor, SimulationRequest, SoftMagneticBody, field_line_seed_points, simulate
+from backend.material_solver import clear_material_cache
 
 
 class FieldLineSeedTests(TestCase):
@@ -256,3 +259,95 @@ class SensorSamplingTests(TestCase):
         np.testing.assert_allclose(np.diff(centers[:, 0]), [25, 25, 25], atol=1e-10)
         self.assertAlmostEqual(centers[0, 2] - (magnet.position[2] + 1.5), 15.2)
         self.assertAlmostEqual(fields["sensor-1"]["local"][2], 34.846, places=3)
+
+
+class SoftMagneticMaterialTests(TestCase):
+    def setUp(self):
+        clear_material_cache()
+
+    @staticmethod
+    def magnet():
+        return Magnet(
+            id="magnet",
+            name="source",
+            shape="cuboid",
+            position=[0, 0, 4],
+            rotation=[0, 0, 0],
+            dimensions=[4, 4, 2],
+            remanence=1200,
+        )
+
+    @staticmethod
+    def plate(relative_permeability=2500):
+        return SoftMagneticBody(
+            id="plate",
+            name="430FR plate",
+            position=[0, 0, 0],
+            rotation=[0, 0, 0],
+            dimensions=[12, 12, 1],
+            materialId="cartech-430fr",
+            relativePermeability=relative_permeability,
+            saturationReferenceT=1.5,
+            coercivityAm=200,
+        )
+
+    @staticmethod
+    def sensor():
+        return Sensor(id="probe", name="probe", position=[0, 0, -2], rotation=[0, 0, 0])
+
+    def test_relative_permeability_one_has_zero_induced_polarization(self):
+        result = simulate(SimulationRequest(
+            magnets=[self.magnet()],
+            soft_bodies=[self.plate(relative_permeability=1)],
+            sensors=[self.sensor()],
+            field_lines=False,
+        ))
+
+        body = result["soft_material_results"][0]
+        self.assertAlmostEqual(body["peak_polarization_t"], 0.0, places=12)
+        self.assertEqual(body["validity"], "valid")
+
+    def test_soft_plate_changes_field_and_returns_diagnostics(self):
+        baseline = simulate(SimulationRequest(
+            magnets=[self.magnet()], sensors=[self.sensor()], field_lines=False,
+        ))
+        with_plate = simulate(SimulationRequest(
+            magnets=[self.magnet()],
+            soft_bodies=[self.plate()],
+            sensors=[self.sensor()],
+            field_lines=False,
+        ))
+
+        baseline_bz = baseline["sensor_fields"]["probe"]["global"][2]
+        plate_bz = with_plate["sensor_fields"]["probe"]["global"][2]
+        self.assertNotAlmostEqual(baseline_bz, plate_bz, places=4)
+        self.assertGreater(with_plate["material_solver"]["cell_count"], 0)
+        self.assertIn(with_plate["soft_material_results"][0]["validity"], {
+            "valid", "near_limit", "outside_linear_model",
+        })
+
+    def test_material_solution_cache_ignores_sensor_position(self):
+        first = simulate(SimulationRequest(
+            magnets=[self.magnet()],
+            soft_bodies=[self.plate()],
+            sensors=[self.sensor()],
+            field_lines=False,
+        ))
+        moved_sensor = self.sensor().model_copy(update={"position": [1, 0, -2]})
+        second = simulate(SimulationRequest(
+            magnets=[self.magnet()],
+            soft_bodies=[self.plate()],
+            sensors=[moved_sensor],
+            plane="xz",
+            field_lines=False,
+        ))
+
+        self.assertFalse(first["material_solver"]["cache_hit"])
+        self.assertTrue(second["material_solver"]["cache_hit"])
+        self.assertEqual(second["material_solver"]["solve_ms"], 0)
+
+    def test_invalid_plate_dimensions_are_rejected(self):
+        with self.assertRaises(ValidationError):
+            SoftMagneticBody.model_validate(
+                {**self.plate().model_dump(), "dimensions": [10, 10, 0]}
+            )

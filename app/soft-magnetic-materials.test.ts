@@ -4,6 +4,7 @@ import {
   applySoftMaterial,
   CUSTOM_SOFT_MATERIAL_ID,
   normalizeSoftBody,
+  normalizeProjectSoftBodies,
   SOFT_MAGNETIC_MATERIALS,
 } from "./soft-magnetic-materials.ts";
 
@@ -42,4 +43,9 @@ test("custom material normalization preserves finite scalar values", () => {
   assert.equal(body.materialId, CUSTOM_SOFT_MATERIAL_ID);
   assert.equal(body.relativePermeability, 1350);
   assert.deepEqual(body.dimensions, [15, 10, 0.7]);
+});
+
+test("project versions without softBodies migrate to an empty collection", () => {
+  assert.deepEqual(normalizeProjectSoftBodies({}), []);
+  assert.equal(normalizeProjectSoftBodies({ softBodies: [{ materialId: "tdk-n87" }] })[0].materialId, "tdk-n87");
 });

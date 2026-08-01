@@ -3,13 +3,16 @@ import test from "node:test";
 import { DEFAULT_MATERIAL_SETTINGS } from "./magnet-materials.ts";
 import {
   captureMagnetTransforms,
+  captureSceneTransforms,
   magnetsAtMotionFrame,
+  objectsAtMotionFrame,
   MAX_MOTION_STEPS,
   MIN_MOTION_STEPS,
   normalizeMotionSteps,
   normalizeMotionTargets,
 } from "./motion-simulation.ts";
-import type { Magnet } from "./reference-benchmarks.ts";
+import { normalizeSoftBody } from "./soft-magnetic-materials.ts";
+import type { Magnet, Vec3 } from "./reference-benchmarks.ts";
 
 const magnet = (id: string, position: [number, number, number], rotation: [number, number, number]): Magnet => ({
   id,
@@ -64,4 +67,17 @@ test("motion import normalization clamps steps and rejects malformed target vect
   assert.equal(normalizeMotionSteps(1), MIN_MOTION_STEPS);
   assert.equal(normalizeMotionSteps(999), MAX_MOTION_STEPS);
   assert.equal(normalizeMotionSteps("not-a-number"), 20);
+});
+
+test("soft plates and permanent magnets share the same motion interpolation", () => {
+  const hardMagnet = magnet("magnet-1", [0, 0, 2], [0, 0, 0]);
+  const softBody = normalizeSoftBody({ id: "plate-1", position: [0, 0, 0], rotation: [0, 0, 0] });
+  const starts = captureSceneTransforms([hardMagnet, softBody]);
+  const targets = {
+    ...starts,
+    "plate-1": { position: [4, 2, 1] as Vec3, rotation: [0, 45, 90] as Vec3 },
+  };
+  const [middle] = objectsAtMotionFrame([softBody], starts, targets, 2, 3);
+  assert.deepEqual(middle.position, [2, 1, 0.5]);
+  assert.deepEqual(middle.rotation, [0, 22.5, 45]);
 });

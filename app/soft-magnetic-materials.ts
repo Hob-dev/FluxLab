@@ -112,3 +112,8 @@ export const applySoftMaterial = (body: SoftMagneticBody, materialId: string): S
     notes: material.limitations,
   };
 };
+
+export const normalizeProjectSoftBodies = (project: { softBodies?: unknown }): SoftMagneticBody[] =>
+  Array.isArray(project.softBodies)
+    ? project.softBodies.map((body, index) => normalizeSoftBody(body as Partial<SoftMagneticBody>, index))
+    : [];

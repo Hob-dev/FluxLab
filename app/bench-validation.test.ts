@@ -28,3 +28,18 @@ test("bench comparison uses the larger of ten percent and measurement uncertaint
 test("bench CSV parser reports a missing required column", () => {
   assert.throws(() => parseBenchCsv("case_id,material_id\na,b"), /Missing CSV columns/);
 });
+
+test("replicates reject inconsistent fixture geometry", () => {
+  const inconsistent = row(12, 2).replace("12,12,1", "13,12,1");
+  assert.throws(
+    () => groupBenchMeasurements(parseBenchCsv(`${BENCH_CSV_HEADER}\n${row(10, 1)}\n${inconsistent}`)),
+    /identical geometry/,
+  );
+});
+
+test("comparison requires matching field direction", () => {
+  const [benchCase] = groupBenchMeasurements(parseBenchCsv(`${BENCH_CSV_HEADER}\n${row(10, 1)}`));
+  const comparison = compareBenchCase(benchCase, -10);
+  assert.equal(comparison.directionMatches, false);
+  assert.equal(comparison.passes, false);
+});

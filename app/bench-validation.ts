@@ -35,6 +35,7 @@ export type BenchComparison = BenchCase & {
   absoluteErrorMt: number;
   percentError: number;
   toleranceMt: number;
+  directionMatches: boolean;
   passes: boolean;
 };
 
@@ -118,6 +119,23 @@ export const parseBenchCsv = (text: string): BenchMeasurement[] => {
 export const groupBenchMeasurements = (measurements: BenchMeasurement[]): BenchCase[] => {
   const groups = Map.groupBy(measurements, (measurement) => measurement.caseId);
   return Array.from(groups, ([caseId, rows]) => {
+    const signature = (row: BenchMeasurement) => JSON.stringify({
+      materialId: row.materialId,
+      plateDimensions: row.plateDimensions,
+      platePosition: row.platePosition,
+      plateRotation: row.plateRotation,
+      magnetDimensions: row.magnetDimensions,
+      magnetPosition: row.magnetPosition,
+      magnetRotation: row.magnetRotation,
+      magnetRemanenceMt: row.magnetRemanenceMt,
+      sensorPosition: row.sensorPosition,
+      sensorRotation: row.sensorRotation,
+      axis: row.axis,
+      temperatureC: row.temperatureC,
+    });
+    if (rows.some((row) => signature(row) !== signature(rows[0]))) {
+      throw new Error(`Case ${caseId}: replicate rows must use identical geometry, material, axis, and temperature.`);
+    }
     const mean = rows.reduce((sum, row) => sum + row.measuredMt, 0) / rows.length;
     const variance = rows.length > 1
       ? rows.reduce((sum, row) => sum + (row.measuredMt - mean) ** 2, 0) / (rows.length - 1)
@@ -139,12 +157,16 @@ export const compareBenchCase = (benchCase: BenchCase, simulatedMt: number): Ben
     ? absoluteErrorMt / Math.abs(benchCase.measuredMeanMt) * 100
     : absoluteErrorMt === 0 ? 0 : Number.POSITIVE_INFINITY;
   const toleranceMt = Math.max(benchCase.uncertaintyMt, Math.abs(benchCase.measuredMeanMt) * 0.1);
+  const directionMatches = Math.abs(benchCase.measuredMeanMt) <= benchCase.uncertaintyMt
+    || Math.abs(simulatedMt) <= benchCase.uncertaintyMt
+    || Math.sign(simulatedMt) === Math.sign(benchCase.measuredMeanMt);
   return {
     ...benchCase,
     simulatedMt,
     absoluteErrorMt,
     percentError,
     toleranceMt,
-    passes: absoluteErrorMt <= toleranceMt,
+    directionMatches,
+    passes: absoluteErrorMt <= toleranceMt && directionMatches,
   };
 };

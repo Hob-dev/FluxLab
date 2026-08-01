@@ -95,6 +95,7 @@ type Simulation = {
   soft_material_results: Array<{
     id: string;
     cell_count: number;
+    mesh_divisions: Vec3;
     mean_polarization_t: number;
     peak_polarization_t: number;
     saturation_ratio: number;
@@ -130,6 +131,7 @@ async function requestSimulation({
   showLines,
   quality,
   signal,
+  useMechanicalSensorOffsets = true,
 }: {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
@@ -139,6 +141,7 @@ async function requestSimulation({
   showLines: boolean;
   quality: "preview" | "refined";
   signal?: AbortSignal;
+  useMechanicalSensorOffsets?: boolean;
 }) {
   const response = await fetch(`${API}/api/simulate`, {
     method: "POST",
@@ -149,8 +152,8 @@ async function requestSimulation({
       soft_bodies: softBodies,
       sensors: sensors.map((sensor) => ({
         ...sensor,
-        sensing_offset: SENSOR_MODELS[sensor.model].sensingOffsetMm,
-        sensing_offsets: SENSOR_MODELS[sensor.model].sensingOffsetsMm,
+        sensing_offset: useMechanicalSensorOffsets ? SENSOR_MODELS[sensor.model].sensingOffsetMm : [0, 0, 0],
+        sensing_offsets: useMechanicalSensorOffsets ? SENSOR_MODELS[sensor.model].sensingOffsetsMm : undefined,
       })),
       plane,
       plane_offset: planeOffset,
@@ -270,10 +273,12 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
   );
 }
 
-function SoftPlateModel({ body, selected, transformEnabled, onSelect, onTransform, transformMode }: {
+function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showMeshDebug, onSelect, onTransform, transformMode }: {
   body: SoftMagneticBody;
   selected: boolean;
   transformEnabled: boolean;
+  meshDivisions?: Vec3;
+  showMeshDebug: boolean;
   onSelect: () => void;
   onTransform: (position: Vec3, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
@@ -282,6 +287,31 @@ function SoftPlateModel({ body, selected, transformEnabled, onSelect, onTransfor
   const scale = 0.001;
   const dimensions = body.dimensions.map((value) => value * scale) as Vec3;
   const rotation = body.rotation.map((value) => THREE.MathUtils.degToRad(value)) as Vec3;
+  const debugGeometry = useMemo(() => {
+    if (!showMeshDebug || !meshDivisions) return null;
+    const [dx, dy, dz] = dimensions;
+    const [nx, ny, nz] = meshDivisions;
+    const segments: number[] = [];
+    const add = (from: Vec3, to: Vec3) => segments.push(...from, ...to);
+    for (let iy = 0; iy <= ny; iy += 1) for (let iz = 0; iz <= nz; iz += 1) {
+      const y = -dy / 2 + dy * iy / ny;
+      const z = -dz / 2 + dz * iz / nz;
+      add([-dx / 2, y, z], [dx / 2, y, z]);
+    }
+    for (let ix = 0; ix <= nx; ix += 1) for (let iz = 0; iz <= nz; iz += 1) {
+      const x = -dx / 2 + dx * ix / nx;
+      const z = -dz / 2 + dz * iz / nz;
+      add([x, -dy / 2, z], [x, dy / 2, z]);
+    }
+    for (let ix = 0; ix <= nx; ix += 1) for (let iy = 0; iy <= ny; iy += 1) {
+      const x = -dx / 2 + dx * ix / nx;
+      const y = -dy / 2 + dy * iy / ny;
+      add([x, y, -dz / 2], [x, y, dz / 2]);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(segments, 3));
+    return geometry;
+  }, [dimensions, meshDivisions, showMeshDebug]);
   const content = (
     <group
       ref={group}
@@ -299,6 +329,7 @@ function SoftPlateModel({ body, selected, transformEnabled, onSelect, onTransfor
           <lineBasicMaterial color="#167a5a" />
         </lineSegments>
       )}
+      {debugGeometry && <lineSegments geometry={debugGeometry}><lineBasicMaterial color="#e8c979" transparent opacity={0.7} /></lineSegments>}
     </group>
   );
 
@@ -379,7 +410,7 @@ function FieldArrow({ point, vector, max }: { point: Vec3; vector: Vec3; max: nu
   return <primitive object={object} />;
 }
 
-function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, transformMode, transformLocked, showArrows, showLines }: {
+function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, transformMode, transformLocked, showArrows, showLines, showMeshDebug }: {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
   sensors: Sensor[];
@@ -394,6 +425,7 @@ function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, o
   transformLocked: boolean;
   showArrows: boolean;
   showLines: boolean;
+  showMeshDebug: boolean;
 }) {
   const max = simulation?.plane.magnitudes.reduce((a, b) => Math.max(a, b), 0) ?? 1;
   return (
@@ -407,7 +439,7 @@ function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, o
         <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMagnetMove(magnet.id, position); if (transformMode === "rotate") onMagnetRotate(magnet.id, rotation); }} transformMode={transformMode} />
       ))}
       {softBodies.map((body) => (
-        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} transformMode={transformMode} />
+        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} transformMode={transformMode} />
       ))}
       {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} onSelect={() => onSelect(sensor.id)} />)}
       {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
@@ -699,6 +731,32 @@ function TmrWaveformChart({ result, name }: {
   );
 }
 
+function BenchComparisonPlot({ comparisons }: { comparisons: BenchComparison[] }) {
+  const values = comparisons.flatMap((comparison) => [comparison.measuredMeanMt, comparison.simulatedMt]);
+  const extent = Math.max(1, ...values.map(Math.abs)) * 1.12;
+  const projectX = (value: number) => 18 + (value + extent) / (2 * extent) * 100;
+  const projectY = (value: number) => 118 - (value + extent) / (2 * extent) * 100;
+  return (
+    <div className="sensor-chart bench-chart">
+      <div className="chart-title"><span>Measured vs simulated</span><span>mT</span></div>
+      <svg viewBox="0 0 136 136" role="img" aria-label="Measured versus simulated magnetic field plot">
+        <line x1="18" y1="118" x2="118" y2="18" className="bench-equality" />
+        <line x1="18" y1="118" x2="122" y2="118" className="chart-axis" />
+        <line x1="18" y1="118" x2="18" y2="14" className="chart-axis" />
+        {comparisons.map((comparison) => (
+          <g key={comparison.caseId}>
+            <line x1={projectX(comparison.measuredMeanMt)} y1={projectY(comparison.measuredMeanMt)} x2={projectX(comparison.measuredMeanMt)} y2={projectY(comparison.simulatedMt)} className="bench-error-line" />
+            <circle cx={projectX(comparison.measuredMeanMt)} cy={projectY(comparison.simulatedMt)} r="3.5" className={comparison.passes ? "bench-point pass" : "bench-point fail"}>
+              <title>{comparison.caseId}: measured {round(comparison.measuredMeanMt)} mT, simulated {round(comparison.simulatedMt)} mT</title>
+            </circle>
+          </g>
+        ))}
+        <text x="75" y="133">Measured</text><text x="2" y="13">Sim.</text>
+      </svg>
+    </div>
+  );
+}
+
 export default function Simulator() {
   const [magnets, setMagnets] = useState<Magnet[]>(initialMagnets);
   const [softBodies, setSoftBodies] = useState<SoftMagneticBody[]>([]);
@@ -708,6 +766,7 @@ export default function Simulator() {
   const [planeOffset, setPlaneOffset] = useState(0);
   const [showLines, setShowLines] = useState(true);
   const [showArrows, setShowArrows] = useState(true);
+  const [showMeshDebug, setShowMeshDebug] = useState(false);
   const [transformMode, setTransformMode] = useState<"translate" | "rotate">("translate");
   const [referenceExample, setReferenceExample] = useState<string | null>(null);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
@@ -999,7 +1058,7 @@ export default function Simulator() {
     setSensors((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item));
   };
   const addSensor = () => {
-    const id = `sensor-${Date.now()}`;
+    const id = `sensor-${crypto.randomUUID()}`;
     const index = sensors.length + 1;
     const next: Sensor = {
       id,
@@ -1015,7 +1074,7 @@ export default function Simulator() {
     setSelectedId(id);
   };
   const addMagnet = (shape: Shape) => {
-    const id = `magnet-${Date.now()}`;
+    const id = `magnet-${crypto.randomUUID()}`;
     const next: Magnet = {
       id,
       name: shape === "cylinder" ? "Cylinder magnet" : "Block magnet",
@@ -1095,6 +1154,14 @@ export default function Simulator() {
     setMagnets((items) => items.filter((magnet) => magnet.id !== id));
     setMotionTargets((current) => Object.fromEntries(Object.entries(current).filter(([magnetId]) => magnetId !== id)));
     setSelectedId("");
+  };
+
+  const updateMagnetDimension = (id: string, index: number, value: number) => {
+    const magnet = magnets.find((item) => item.id === id);
+    if (!magnet) return;
+    const dimensions = [...magnet.dimensions];
+    dimensions[index] = value;
+    updateMagnet(id, { dimensions });
   };
 
   const deleteSoftBody = (id: string) => {
@@ -1285,6 +1352,7 @@ export default function Simulator() {
           planeOffset: measurement.sensorPosition[2],
           showLines: false,
           quality: "refined",
+          useMechanicalSensorOffsets: false,
         });
         const field = result.sensor_fields[fixtureSensor.id]?.local;
         if (!field) throw new Error(`Case ${benchCase.caseId}: solver returned no probe field.`);
@@ -1380,6 +1448,9 @@ export default function Simulator() {
       ? "Complete"
       : motionFrames && motionFrame > 1 ? "Paused"
         : motionFrames ? "Ready" : "Set targets";
+  const benchValidationLabel = benchComparisons.length === 0
+    ? "Bench pending"
+    : benchComparisons.every((comparison) => comparison.passes) ? "Bench passed" : "Review failures";
 
   return (
     <main className="app-shell">
@@ -1491,7 +1562,7 @@ export default function Simulator() {
           </section>
 
           <section className="side-section bench-validation">
-            <div className="section-head"><span className="section-title">Physical validation</span><span className="reference-badge geometry">Bench pending</span></div>
+            <div className="section-head"><span className="section-title">Physical validation</span><span className={`reference-badge ${benchComparisons.length > 0 && benchComparisons.every((comparison) => comparison.passes) ? "direct" : "geometry"}`}>{benchValidationLabel}</span></div>
             <p className="hint">Import repeated Hall-probe measurements. FluxLab rebuilds each fixture case at refined quality and applies the 10% or stated-uncertainty acceptance rule.</p>
             <input ref={validationInput} type="file" accept=".csv,text/csv" hidden onChange={importBenchValidation} />
             <div className="bench-actions">
@@ -1500,10 +1571,12 @@ export default function Simulator() {
             </div>
             {benchComparisons.length > 0 && <div className="bench-report">
               <div className="object-meta">{benchFileName} · {benchComparisons.filter((comparison) => comparison.passes).length}/{benchComparisons.length} cases pass</div>
+              <BenchComparisonPlot comparisons={benchComparisons} />
               {benchComparisons.map((comparison) => <div className="bench-result" key={comparison.caseId}>
                 <div><b>{comparison.caseId}</b><span className={comparison.passes ? "pass" : "fail"}>{comparison.passes ? "Pass" : "Review"}</span></div>
                 <small>Measured {round(comparison.measuredMeanMt, 3)} mT · Simulated {round(comparison.simulatedMt, 3)} mT</small>
                 <small>Error {round(comparison.absoluteErrorMt, 3)} mT · {Number.isFinite(comparison.percentError) ? `${round(comparison.percentError, 1)}%` : "n/a"} · n={comparison.replicates}</small>
+                <small>Direction {comparison.directionMatches ? "agrees" : "does not agree"} · tolerance {round(comparison.toleranceMt, 3)} mT</small>
               </div>)}
             </div>}
           </section>
@@ -1546,6 +1619,10 @@ export default function Simulator() {
               <input type="checkbox" checked={showArrows} onChange={(e) => setShowArrows(e.target.checked)} />
               <span><div className="object-name">Vector plane</div><div className="object-meta">Direction and relative strength</div></span>
             </label>
+            {softBodies.length > 0 && <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
+              <input type="checkbox" checked={showMeshDebug} onChange={(event) => setShowMeshDebug(event.target.checked)} />
+              <span><div className="object-name">Debug material mesh</div><div className="object-meta">Show the solved cuboid cell boundaries</div></span>
+            </label>}
             <div className="field-row" style={{ marginTop: 10 }}>
               <div className="field"><label>Plane</label><select value={plane} onChange={(e) => { invalidateMotionRun(); setPlane(e.target.value as typeof plane); }}><option value="xy">XY</option><option value="xz">XZ</option><option value="yz">YZ</option></select></div>
               <div className="field" style={{ gridColumn: "span 2" }}><label>Offset (mm)</label><input type="number" step=".5" value={planeOffset} onChange={(e) => { invalidateMotionRun(); setPlaneOffset(Number(e.target.value)); }} /></div>
@@ -1562,7 +1639,7 @@ export default function Simulator() {
                   <span>Mesh cells</span><b>{simulation?.material_solver.cell_count ?? "—"}</b>
                   <span>Last solve</span><b>{simulation ? `${round(simulation.material_solver.solve_ms, 1)} ms` : "—"}</b>
                   <span>Material cache</span><b>{simulation?.material_solver.cache_hit ? "Reused" : "Fresh"}</b>
-                  <span>Validation</span><b>Bench pending</b>
+                  <span>Validation</span><b>{benchValidationLabel}</b>
                 </div>
                 <button className="secondary-btn refine-current-btn" disabled={busy || motionPreparing} onClick={() => void refineCurrentScene()}>Refine current frame</button>
                 {simulation?.material_solver.warnings.map((warning) => <div className="material-warning" key={warning}>{warning}</div>)}
@@ -1579,7 +1656,7 @@ export default function Simulator() {
         <section className="center">
           <div className="viewport">
             <div className="canvas-wrap">
-              <MagneticScene magnets={magnets} softBodies={softBodies} sensors={sensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateMagnet(id, { position })} onMagnetRotate={(id, rotation) => updateMagnet(id, { rotation })} onSoftBodyMove={(id, position) => updateSoftBody(id, { position })} onSoftBodyRotate={(id, rotation) => updateSoftBody(id, { rotation })} transformMode={transformMode} transformLocked={motionPlaying || motionPreparing} showArrows={showArrows} showLines={showLines} />
+              <MagneticScene magnets={magnets} softBodies={softBodies} sensors={sensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateMagnet(id, { position })} onMagnetRotate={(id, rotation) => updateMagnet(id, { rotation })} onSoftBodyMove={(id, position) => updateSoftBody(id, { position })} onSoftBodyRotate={(id, rotation) => updateSoftBody(id, { rotation })} transformMode={transformMode} transformLocked={motionPlaying || motionPreparing} showArrows={showArrows} showLines={showLines} showMeshDebug={showMeshDebug} />
             </div>
             <div className="view-toolbar">
               <button disabled={motionPlaying || motionPreparing} className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
@@ -1829,7 +1906,7 @@ export default function Simulator() {
               <section className="side-section geometry-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Geometry</div>
                 <div className="field-row">
-                  {selected.shape === "cylinder" ? ["Diameter", "Height"].map((label, i) => <div className="field" key={label}><label>{label}</label><div className="field-unit"><input type="number" min=".1" step=".5" value={selected.dimensions[i]} onChange={(e) => { const dimensions = [...selected.dimensions]; dimensions[i] = Number(e.target.value); updateMagnet(selected.id, { dimensions }); }} /><span>mm</span></div></div>) : ["X", "Y", "Z"].map((label, i) => <div className="field" key={label}><label>{label}</label><div className="field-unit"><input type="number" min=".1" step=".5" value={selected.dimensions[i]} onChange={(e) => { const dimensions = [...selected.dimensions]; dimensions[i] = Number(e.target.value); updateMagnet(selected.id, { dimensions }); }} /><span>mm</span></div></div>)}
+                  {(selected.shape === "cylinder" ? ["Diameter", "Height"] : ["X", "Y", "Z"]).map((label, index) => <div className="field" key={label}><label>{label}</label><div className="field-unit"><input type="number" min=".1" step=".5" value={selected.dimensions[index]} onChange={(event) => updateMagnetDimension(selected.id, index, Number(event.target.value))} /><span>mm</span></div></div>)}
                 </div>
                 <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}><input type="checkbox" checked={selected.visible} onChange={(e) => updateMagnet(selected.id, { visible: e.target.checked })} /><span className="object-name">Visible and active</span></label>
                 <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => deleteMagnet(selected.id)}>Delete magnet</button>
@@ -1868,12 +1945,20 @@ export default function Simulator() {
                     <label>Coercivity</label>
                     <div className="field-unit"><EditableNumberInput ariaLabel="Soft material coercivity" min={0} normalize={(value) => Math.max(0, value)} precision={1} step={10} value={selectedSoftBody.coercivityAm} onCommit={(coercivityAm) => updateSoftBody(selectedSoftBody.id, { coercivityAm })} /><span>A/m</span></div>
                   </div>
+                  <div className="field">
+                    <label>Reference temp.</label>
+                    <div className="field-unit"><EditableNumberInput ariaLabel="Soft material reference temperature" precision={1} step={5} value={selectedSoftBody.referenceTemperatureC} onCommit={(referenceTemperatureC) => updateSoftBody(selectedSoftBody.id, { referenceTemperatureC })} /><span>°C</span></div>
+                  </div>
                 </div>
                 {selectedSoftMaterial && <div className="material-summary soft-material-summary">
                   <div className="object-name">{selectedSoftMaterial.family}</div>
-                  <div className="object-meta">{selectedSoftMaterial.condition}</div>
+                  <div className="object-meta">{selectedSoftMaterial.manufacturer} · {selectedSoftMaterial.condition}</div>
+                  <div className="mechanical-grid">
+                    <span>Reference temp.</span><b>{selectedSoftMaterial.referenceTemperatureC} °C</b>
+                    <span>Heat treatment</span><b>{selectedSoftMaterial.heatTreatment}</b>
+                  </div>
                   <p className="hint">{selectedSoftMaterial.permeabilityBasis}</p>
-                  <p className="hint">{selectedSoftMaterial.heatTreatment}</p>
+                  <p className="hint">{selectedSoftMaterial.limitations}</p>
                 </div>}
                 {selectedSoftBody.materialId === CUSTOM_SOFT_MATERIAL_ID && <>
                   <div className="field" style={{ marginTop: 9 }}><label>Reference / source name</label><input value={selectedSoftBody.sourceName} onChange={(event) => updateSoftBody(selectedSoftBody.id, { sourceName: event.target.value })} /></div>

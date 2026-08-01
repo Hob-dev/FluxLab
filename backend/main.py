@@ -7,10 +7,10 @@ import magpylib as magpy
 import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy.spatial.transform import Rotation
 
-from backend.material_solver import material_scene_key, solve_soft_materials
+from backend.material_solver import material_response_version, material_scene_key, solve_soft_materials
 
 
 class Magnet(BaseModel):
@@ -39,6 +39,8 @@ class Sensor(BaseModel):
 
 
 class SoftMagneticBody(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     id: str
     name: str
     shape: Literal["plate"] = "plate"
@@ -193,7 +195,13 @@ def trace_lines(sources, magnets: list[Magnet], span: float):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "engine": "magpylib", "version": magpy.__version__}
+    return {
+        "status": "ok",
+        "engine": "magpylib",
+        "version": magpy.__version__,
+        "material_engine": "magpylib-material-response",
+        "material_version": material_response_version,
+    }
 
 
 @app.post("/api/simulate")
@@ -201,8 +209,30 @@ def simulate(request: SimulationRequest):
     permanent_sources = build_sources(request.magnets)
     soft_payload = [body.model_dump() for body in request.soft_bodies]
     cache_key = material_scene_key({
-        "magnets": [magnet.model_dump() for magnet in request.magnets if magnet.visible],
-        "soft_bodies": [body for body in soft_payload if body["visible"]],
+        "magnets": [
+            {
+                "shape": magnet.shape,
+                "position": magnet.position,
+                "rotation": magnet.rotation,
+                "dimensions": magnet.dimensions,
+                "remanence": magnet.remanence,
+                "polarity": magnet.polarity,
+            }
+            for magnet in request.magnets if magnet.visible
+        ],
+        "soft_bodies": [
+            {
+                "id": body["id"],
+                "position": body["position"],
+                "rotation": body["rotation"],
+                "dimensions": body["dimensions"],
+                "relativePermeability": body["relativePermeability"],
+                "saturationReferenceT": body["saturationReferenceT"],
+                "coercivityAm": body["coercivityAm"],
+                "referenceTemperatureC": body["referenceTemperatureC"],
+            }
+            for body in soft_payload if body["visible"]
+        ],
         "quality": request.material_quality,
     })
     material_solution = solve_soft_materials(

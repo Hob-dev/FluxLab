@@ -5,8 +5,8 @@ from scipy.spatial.transform import Rotation
 
 from pydantic import ValidationError
 
-from backend.main import Magnet, Sensor, SimulationRequest, SoftMagneticBody, field_line_seed_points, simulate
-from backend.material_solver import clear_material_cache
+from backend.main import Magnet, Sensor, SimulationRequest, SoftMagneticBody, build_sources, field_line_seed_points, sample_field, simulate
+from backend.material_solver import _allocate_cells, clear_material_cache
 
 
 class FieldLineSeedTests(TestCase):
@@ -295,6 +295,16 @@ class SoftMagneticMaterialTests(TestCase):
     def sensor():
         return Sensor(id="probe", name="probe", position=[0, 0, -2], rotation=[0, 0, 0])
 
+    def test_permanent_only_scene_preserves_direct_magpylib_path(self):
+        magnet = self.magnet()
+        sensor = self.sensor()
+        result = simulate(SimulationRequest(
+            magnets=[magnet], sensors=[sensor], field_lines=False, resolution=7,
+        ))
+        direct = sample_field(build_sources([magnet]), np.asarray([sensor.position]))[0]
+        np.testing.assert_allclose(result["sensor_fields"]["probe"]["global"], direct, rtol=0, atol=1e-12)
+        self.assertEqual(result["material_solver"]["mode"], "permanent_only")
+
     def test_relative_permeability_one_has_zero_induced_polarization(self):
         result = simulate(SimulationRequest(
             magnets=[self.magnet()],
@@ -351,3 +361,91 @@ class SoftMagneticMaterialTests(TestCase):
             SoftMagneticBody.model_validate(
                 {**self.plate().model_dump(), "dimensions": [10, 10, 0]}
             )
+        with self.assertRaises(ValidationError):
+            SoftMagneticBody.model_validate(
+                {**self.plate().model_dump(), "dimensions": [10, float("nan"), 1]}
+            )
+        with self.assertRaises(ValidationError):
+            SoftMagneticBody.model_validate(
+                {**self.plate().model_dump(), "relativePermeability": 0.999}
+            )
+
+    def test_nonphysical_metadata_changes_reuse_material_solution(self):
+        first = simulate(SimulationRequest(
+            magnets=[self.magnet()], soft_bodies=[self.plate()], sensors=[self.sensor()],
+            field_lines=False, resolution=7,
+        ))
+        renamed = self.plate().model_copy(update={"name": "renamed plate", "notes": "new note"})
+        second = simulate(SimulationRequest(
+            magnets=[self.magnet()], soft_bodies=[renamed], sensors=[self.sensor()],
+            field_lines=False, resolution=7,
+        ))
+        self.assertFalse(first["material_solver"]["cache_hit"])
+        self.assertTrue(second["material_solver"]["cache_hit"])
+
+    def test_quality_cell_caps_hold_for_multiple_high_aspect_plates(self):
+        bodies = [
+            {
+                **self.plate().model_dump(),
+                "id": f"plate-{index}",
+                "dimensions": dimensions,
+            }
+            for index, dimensions in enumerate(
+                ([80, 8, 0.4], [8, 80, 0.4], [35, 35, 0.2], [4, 4, 20])
+            )
+        ]
+        preview = _allocate_cells(bodies, "preview")
+        refined = _allocate_cells(bodies, "refined")
+        self.assertLessEqual(sum(int(np.prod(divisions)) for divisions in preview), 128)
+        self.assertLessEqual(sum(int(np.prod(divisions)) for divisions in refined), 512)
+        self.assertTrue(all(np.all(divisions >= 1) for divisions in preview + refined))
+
+    def test_multiple_plates_interact_and_geometry_changes_invalidate_cache(self):
+        left = self.plate().model_copy(update={"id": "left", "position": [-3, 0, 0], "dimensions": [5, 8, 1]})
+        right = self.plate().model_copy(update={"id": "right", "position": [3, 0, 0], "dimensions": [5, 8, 1]})
+        first = simulate(SimulationRequest(
+            magnets=[self.magnet()], soft_bodies=[left, right], sensors=[self.sensor()],
+            field_lines=False, resolution=7,
+        ))
+        repeated = simulate(SimulationRequest(
+            magnets=[self.magnet()], soft_bodies=[left, right], sensors=[self.sensor()],
+            field_lines=False, resolution=7,
+        ))
+        moved = simulate(SimulationRequest(
+            magnets=[self.magnet()],
+            soft_bodies=[left, right.model_copy(update={"position": [4, 0, 0], "rotation": [0, 15, 0]})],
+            sensors=[self.sensor()], field_lines=False, resolution=7,
+        ))
+        self.assertEqual(len(first["soft_material_results"]), 2)
+        self.assertFalse(first["material_solver"]["cache_hit"])
+        self.assertTrue(repeated["material_solver"]["cache_hit"])
+        self.assertFalse(moved["material_solver"]["cache_hit"])
+        self.assertNotAlmostEqual(
+            first["sensor_fields"]["probe"]["global"][2],
+            moved["sensor_fields"]["probe"]["global"][2],
+            places=6,
+        )
+
+    def test_saturation_reference_only_labels_and_never_clamps_solution(self):
+        initial = simulate(SimulationRequest(
+            magnets=[self.magnet()], soft_bodies=[self.plate()], sensors=[self.sensor()],
+            field_lines=False, resolution=7,
+        ))
+        peak = initial["soft_material_results"][0]["peak_polarization_t"]
+        near_plate = self.plate().model_copy(update={"saturationReferenceT": peak / 0.8})
+        outside_plate = self.plate().model_copy(update={"saturationReferenceT": peak / 1.1})
+        near = simulate(SimulationRequest(
+            magnets=[self.magnet()], soft_bodies=[near_plate], sensors=[self.sensor()],
+            field_lines=False, resolution=7,
+        ))
+        outside = simulate(SimulationRequest(
+            magnets=[self.magnet()], soft_bodies=[outside_plate], sensors=[self.sensor()],
+            field_lines=False, resolution=7,
+        ))
+        self.assertEqual(near["soft_material_results"][0]["validity"], "near_limit")
+        self.assertEqual(outside["soft_material_results"][0]["validity"], "outside_linear_model")
+        self.assertAlmostEqual(
+            near["sensor_fields"]["probe"]["global"][2],
+            outside["sensor_fields"]["probe"]["global"][2],
+            places=12,
+        )

@@ -70,7 +70,12 @@ def _allocate_cells(bodies: list[dict[str, Any]], quality: MaterialQuality) -> l
     return divisions
 
 
-def _body_result(body: dict[str, Any], sources: list[Any], cell_count: int) -> dict[str, Any]:
+def _body_result(
+    body: dict[str, Any],
+    sources: list[Any],
+    cell_count: int,
+    mesh_divisions: np.ndarray,
+) -> dict[str, Any]:
     polarizations = np.asarray([
         source.orientation.apply((0.0, 0.0, 0.0) if source.polarization is None else source.polarization)
         for source in sources
@@ -84,11 +89,26 @@ def _body_result(body: dict[str, Any], sources: list[Any], cell_count: int) -> d
     return {
         "id": body["id"],
         "cell_count": cell_count,
+        "mesh_divisions": [int(value) for value in mesh_divisions],
         "mean_polarization_t": mean,
         "peak_polarization_t": peak,
         "saturation_ratio": ratio,
         "validity": validity,
     }
+
+
+def _body_warnings(bodies: list[dict[str, Any]], results: tuple[dict[str, Any], ...]) -> list[str]:
+    warnings: list[str] = []
+    for body, result in zip(bodies, results, strict=True):
+        if result["cell_count"] < 8:
+            warnings.append(f"{body['name']} received only {result['cell_count']} mesh cells; use refined quality for design decisions.")
+        if body["relativePermeability"] >= 100_000:
+            warnings.append(f"{body['name']} uses an extremely high low-field permeability that is highly condition-sensitive.")
+        if result["validity"] == "near_limit":
+            warnings.append(f"{body['name']} is near its saturation reference; the constant-permeability approximation is weakening.")
+        elif result["validity"] == "outside_linear_model":
+            warnings.append(f"{body['name']} exceeds its saturation reference; this result is a linear extrapolation, not a saturated solution.")
+    return warnings
 
 
 def solve_soft_materials(
@@ -123,6 +143,7 @@ def solve_soft_materials(
                 "solve_ms": 0.0,
                 "cached_solve_ms": cached.solver["solve_ms"],
                 "cache_hit": True,
+                "warnings": _body_warnings(active, cached.body_results),
             }
             return MaterialSceneSolution(cached.sources, cached.body_results, diagnostics)
 
@@ -131,7 +152,6 @@ def solve_soft_materials(
         soft_cells: list[Any] = []
         body_ranges: list[tuple[int, int]] = []
         susceptibilities: list[float] = []
-        warnings: list[str] = []
 
         for body, subdivision in zip(active, divisions, strict=True):
             cuboid = magpy.magnet.Cuboid(
@@ -147,10 +167,6 @@ def solve_soft_materials(
             body_ranges.append((start, len(soft_cells)))
             susceptibility = float(body["relativePermeability"]) - 1.0
             susceptibilities.extend([susceptibility] * len(cells))
-            if len(cells) < 8:
-                warnings.append(f"{body['name']} received only {len(cells)} mesh cells; use refined quality for design decisions.")
-            if body["relativePermeability"] >= 100_000:
-                warnings.append(f"{body['name']} uses an extremely high low-field permeability that is highly condition-sensitive.")
 
         if permanent_sources:
             positions = np.asarray([cell.position for cell in soft_cells])
@@ -169,14 +185,10 @@ def solve_soft_materials(
         solved_soft = list(solved.sources_all)
         solved_sources = tuple([*permanent_sources, *solved_soft])
         body_results = tuple(
-            _body_result(body, solved_soft[start:end], end - start)
-            for body, (start, end) in zip(active, body_ranges, strict=True)
+            _body_result(body, solved_soft[start:end], end - start, subdivision)
+            for body, (start, end), subdivision in zip(active, body_ranges, divisions, strict=True)
         )
-        for body, result in zip(active, body_results, strict=True):
-            if result["validity"] == "near_limit":
-                warnings.append(f"{body['name']} is near its saturation reference; the constant-permeability approximation is weakening.")
-            elif result["validity"] == "outside_linear_model":
-                warnings.append(f"{body['name']} exceeds its saturation reference; this result is a linear extrapolation, not a saturated solution.")
+        warnings = _body_warnings(active, body_results)
 
         elapsed_ms = (perf_counter() - started) * 1000
         diagnostics = {

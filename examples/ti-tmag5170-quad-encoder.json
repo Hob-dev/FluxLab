@@ -36,7 +36,8 @@
       "position": [-37.23, 0.04, 0],
       "rotation": [0, 0, 0],
       "model": "tmag5170-a1",
-      "hallRange": 50
+      "hallRange": 25,
+      "hallRanges": [25, 50, 50]
     },
     {
       "id": "ti-tmag5170-sensor-2",
@@ -44,7 +45,8 @@
       "position": [-12.23, 0.04, 0],
       "rotation": [0, 0, 0],
       "model": "tmag5170-a1",
-      "hallRange": 50
+      "hallRange": 25,
+      "hallRanges": [25, 50, 50]
     },
     {
       "id": "ti-tmag5170-sensor-3",
@@ -52,7 +54,8 @@
       "position": [12.77, 0.04, 0],
       "rotation": [0, 0, 0],
       "model": "tmag5170-a1",
-      "hallRange": 50
+      "hallRange": 25,
+      "hallRanges": [25, 50, 50]
     },
     {
       "id": "ti-tmag5170-sensor-4",
@@ -60,7 +63,8 @@
       "position": [37.77, 0.04, 0],
       "rotation": [0, 0, 0],
       "model": "tmag5170-a1",
-      "hallRange": 50
+      "hallRange": 25,
+      "hallRanges": [25, 50, 50]
     }
   ],
   "view": {

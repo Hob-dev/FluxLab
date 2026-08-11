@@ -3,7 +3,7 @@
 import { Canvas } from "@react-three/fiber";
 import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei";
 import * as THREE from "three";
-import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   calculateCt130,
   calculateDrv5055,
@@ -21,11 +21,12 @@ import {
   DualHallSwitchState,
   HallRange,
   normalizeHallRange,
+  normalizeTmag5170Ranges,
   normalizeDrv5055Supply,
-  normalizeSensorModel,
   SENSOR_MODELS,
   SensorModelId,
   Tmag5170Range,
+  Tmag5170Ranges,
   Tmag5253Range,
 } from "./sensor-models";
 import {
@@ -59,14 +60,12 @@ import {
   MAX_MOTION_STEPS,
   MIN_MOTION_STEPS,
   normalizeMotionSteps,
-  normalizeSceneMotionTargets,
 } from "./motion-simulation";
 import {
   applySoftMaterial,
   CUSTOM_SOFT_MATERIAL_ID,
   DEFAULT_SOFT_MATERIAL,
   getSoftMaterial,
-  normalizeProjectSoftBodies,
   SOFT_MAGNETIC_MATERIALS,
   SoftMagneticBody,
   SoftMaterialValidity,
@@ -79,6 +78,20 @@ import {
   groupBenchMeasurements,
   parseBenchCsv,
 } from "./bench-validation";
+import {
+  cloneBenchmarkWorkspace,
+} from "./benchmark-session";
+import type { BenchmarkWorkspaceSnapshot } from "./benchmark-session";
+import {
+  createFluxLabProject,
+  DEFAULT_PROJECT_NAME,
+  DEFAULT_TRANSLATION_SNAP_MM,
+  normalizeProjectName,
+  normalizeTranslationSnapMm,
+  parseFluxLabProjectJson,
+  projectDownloadFileName,
+  projectNameFromFileName,
+} from "./project-file";
 
 type PlaneData = { points: Vec3[]; vectors: Vec3[]; magnitudes: number[] };
 type SensorField = {
@@ -116,11 +129,20 @@ type Simulation = {
 type MotionFrame = {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
+  sensors: Sensor[];
   simulation: Simulation;
 };
 
 const API = "http://127.0.0.1:8000";
 const defaultRemanence = materialRemanence(DEFAULT_MATERIAL_SETTINGS);
+
+const simulationFailureMessage = (context: string, cause: unknown) => {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (/failed to fetch|networkerror|load failed/i.test(message)) {
+    return `${context}: the Magpylib service is not reachable. Start it with start-simulator.ps1, then retry.`;
+  }
+  return `${context}: ${message}`;
+};
 
 async function requestSimulation({
   magnets,
@@ -198,7 +220,7 @@ const initialMagnets: Magnet[] = [
 ];
 
 const initialSensors: Sensor[] = [
-  { id: "sensor-1", name: "Sensor probe 1", position: [0, 0, -4], rotation: [0, 0, 0], model: "tmag5170-a1", hallRange: 50, supplyVoltage: 5 },
+  { id: "sensor-1", name: "Sensor probe 1", position: [0, 0, -4], rotation: [0, 0, 0], model: "tmag5170-a1", hallRange: 50, hallRanges: [50, 50, 50], supplyVoltage: 5 },
 ];
 
 const round = (value: number, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) : "—";
@@ -207,13 +229,14 @@ const rangeLabel = (range: [number, number], unit: string) => range[0] === range
   ? `${round(range[0], 1)} ${unit}`
   : `${round(range[0], 1)}–${round(range[1], 1)} ${unit}`;
 
-function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform, transformMode }: {
+function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm }: {
   magnet: Magnet;
   selected: boolean;
   transformEnabled: boolean;
   onSelect: () => void;
   onTransform: (position: Vec3, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
+  translationSnapMm: number;
 }) {
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
@@ -256,24 +279,27 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
 
   if (!selected || !transformEnabled) return content;
   return (
-    <TransformControls
-      mode={transformMode}
-      size={0.7}
-      onObjectChange={() => {
-        const p = group.current?.position;
-        const r = group.current?.rotation;
-        if (p && r) onTransform(
-          [p.x / scale, p.y / scale, p.z / scale],
-          [THREE.MathUtils.radToDeg(r.x), THREE.MathUtils.radToDeg(r.y), THREE.MathUtils.radToDeg(r.z)],
-        );
-      }}
-    >
+    <>
       {content}
-    </TransformControls>
+      <TransformControls
+        object={group}
+        mode={transformMode}
+        size={1.05}
+        translationSnap={translationSnapMm * scale}
+        onObjectChange={() => {
+          const p = group.current?.position;
+          const r = group.current?.rotation;
+          if (p && r) onTransform(
+            [p.x / scale, p.y / scale, p.z / scale],
+            [THREE.MathUtils.radToDeg(r.x), THREE.MathUtils.radToDeg(r.y), THREE.MathUtils.radToDeg(r.z)],
+          );
+        }}
+      />
+    </>
   );
 }
 
-function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showMeshDebug, onSelect, onTransform, transformMode }: {
+function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showMeshDebug, onSelect, onTransform, transformMode, translationSnapMm }: {
   body: SoftMagneticBody;
   selected: boolean;
   transformEnabled: boolean;
@@ -282,6 +308,7 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
   onSelect: () => void;
   onTransform: (position: Vec3, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
+  translationSnapMm: number;
 }) {
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
@@ -335,28 +362,40 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
 
   if (!selected || !transformEnabled) return content;
   return (
-    <TransformControls
-      mode={transformMode}
-      size={0.7}
-      onObjectChange={() => {
-        const position = group.current?.position;
-        const nextRotation = group.current?.rotation;
-        if (position && nextRotation) onTransform(
-          [position.x / scale, position.y / scale, position.z / scale],
-          [
-            THREE.MathUtils.radToDeg(nextRotation.x),
-            THREE.MathUtils.radToDeg(nextRotation.y),
-            THREE.MathUtils.radToDeg(nextRotation.z),
-          ],
-        );
-      }}
-    >
+    <>
       {content}
-    </TransformControls>
+      <TransformControls
+        object={group}
+        mode={transformMode}
+        size={1.05}
+        translationSnap={translationSnapMm * scale}
+        onObjectChange={() => {
+          const position = group.current?.position;
+          const nextRotation = group.current?.rotation;
+          if (position && nextRotation) onTransform(
+            [position.x / scale, position.y / scale, position.z / scale],
+            [
+              THREE.MathUtils.radToDeg(nextRotation.x),
+              THREE.MathUtils.radToDeg(nextRotation.y),
+              THREE.MathUtils.radToDeg(nextRotation.z),
+            ],
+          );
+        }}
+      />
+    </>
   );
 }
 
-function SensorModel({ sensor, selected, onSelect }: { sensor: Sensor; selected: boolean; onSelect: () => void }) {
+function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm }: {
+  sensor: Sensor;
+  selected: boolean;
+  transformEnabled: boolean;
+  onSelect: () => void;
+  onTransform: (position: Vec3, rotation: Vec3) => void;
+  transformMode: "translate" | "rotate";
+  translationSnapMm: number;
+}) {
+  const group = useRef<THREE.Group>(null);
   const scale = 0.001;
   const rotation = sensor.rotation.map((v) => THREE.MathUtils.degToRad(v)) as Vec3;
   const definition = SENSOR_MODELS[sensor.model];
@@ -367,8 +406,8 @@ function SensorModel({ sensor, selected, onSelect }: { sensor: Sensor; selected:
   const rowAxisIndex = leadAxisIndex === 0 ? 1 : 0;
   const leadLength = Math.max(0.0002, (definition.leadSpanMm * scale - body[leadAxisIndex]) / 2);
   const leadSize: Vec3 = definition.leadAxis === "x" ? [leadLength, 0.00024, 0.00012] : [0.00024, leadLength, 0.00012];
-  return (
-    <group position={sensor.position.map((v) => v * scale) as Vec3} rotation={rotation}>
+  const content = (
+    <group ref={group} position={sensor.position.map((v) => v * scale) as Vec3} rotation={rotation}>
       <mesh onClick={(event) => { event.stopPropagation(); onSelect(); }}>
         <boxGeometry args={body} />
         <meshStandardMaterial color={selected ? "#167a5a" : "#212d29"} roughness={0.65} />
@@ -392,10 +431,37 @@ function SensorModel({ sensor, selected, onSelect }: { sensor: Sensor; selected:
           <sphereGeometry args={[0.00018, 16, 8]} />
           <meshBasicMaterial color="#f0b447" depthTest={false} />
         </mesh>)}
-      <primitive object={new THREE.ArrowHelper(new THREE.Vector3(1,0,0), new THREE.Vector3(), .004, 0xdb5f52, .001, .0006)} />
-      <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(), .004, 0x167a5a, .001, .0006)} />
-      <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,0,1), new THREE.Vector3(), .004, 0x3f69c5, .001, .0006)} />
+      {(!selected || !transformEnabled) && <>
+        <primitive object={new THREE.ArrowHelper(new THREE.Vector3(1,0,0), new THREE.Vector3(), .004, 0xdb5f52, .001, .0006)} />
+        <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(), .004, 0x167a5a, .001, .0006)} />
+        <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,0,1), new THREE.Vector3(), .004, 0x3f69c5, .001, .0006)} />
+      </>}
     </group>
+  );
+
+  if (!selected || !transformEnabled) return content;
+  return (
+    <>
+      {content}
+      <TransformControls
+        object={group}
+        mode={transformMode}
+        size={1.05}
+        translationSnap={translationSnapMm * scale}
+        onObjectChange={() => {
+          const position = group.current?.position;
+          const nextRotation = group.current?.rotation;
+          if (position && nextRotation) onTransform(
+            [position.x / scale, position.y / scale, position.z / scale],
+            [
+              THREE.MathUtils.radToDeg(nextRotation.x),
+              THREE.MathUtils.radToDeg(nextRotation.y),
+              THREE.MathUtils.radToDeg(nextRotation.z),
+            ],
+          );
+        }}
+      />
+    </>
   );
 }
 
@@ -410,7 +476,7 @@ function FieldArrow({ point, vector, max }: { point: Vec3; vector: Vec3; max: nu
   return <primitive object={object} />;
 }
 
-function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, transformMode, transformLocked, showArrows, showLines, showMeshDebug }: {
+function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onSensorMove, onSensorRotate, transformMode, transformLocked, translationSnapMm, showArrows, showLines, showMeshDebug }: {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
   sensors: Sensor[];
@@ -421,8 +487,11 @@ function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, o
   onMagnetRotate: (id: string, rotation: Vec3) => void;
   onSoftBodyMove: (id: string, position: Vec3) => void;
   onSoftBodyRotate: (id: string, rotation: Vec3) => void;
+  onSensorMove: (id: string, position: Vec3) => void;
+  onSensorRotate: (id: string, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
   transformLocked: boolean;
+  translationSnapMm: number;
   showArrows: boolean;
   showLines: boolean;
   showMeshDebug: boolean;
@@ -436,12 +505,12 @@ function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, o
       <Grid args={[.04, .04]} cellSize={.001} sectionSize={.005} cellColor="#c7cbc5" sectionColor="#9ca69f" fadeDistance={.065} infiniteGrid />
       <axesHelper args={[.014]} />
       {magnets.map((magnet) => (
-        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMagnetMove(magnet.id, position); if (transformMode === "rotate") onMagnetRotate(magnet.id, rotation); }} transformMode={transformMode} />
+        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMagnetMove(magnet.id, position); if (transformMode === "rotate") onMagnetRotate(magnet.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} />
       ))}
       {softBodies.map((body) => (
-        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} transformMode={transformMode} />
+        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} />
       ))}
-      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} onSelect={() => onSelect(sensor.id)} />)}
+      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} transformEnabled={!transformLocked} onSelect={() => onSelect(sensor.id)} onTransform={(position, rotation) => { onSensorMove(sensor.id, position); if (transformMode === "rotate") onSensorRotate(sensor.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} />)}
       {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
       {showLines && simulation?.lines.map((points, i) => points.length > 1 && (
         <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={0.78} />
@@ -588,20 +657,20 @@ function EditableNumberInput({
 function HallTransferChart({ result }: { result: ReturnType<typeof calculateTmag5170> }) {
   const colors = ["#db5f52", "#167a5a", "#3f69c5"];
   const labels = ["X", "Y", "Z"];
-  const markerX = (field: number) => 18 + Math.max(0, Math.min(1, (field + result.rangeMt) / (2 * result.rangeMt))) * 284;
+  const markerX = (field: number, range: number) => 18 + Math.max(0, Math.min(1, (field + range) / (2 * range))) * 284;
   const markerY = (code: number) => 96 - (code + 2048) / 4095 * 76;
   return (
     <div className="sensor-chart">
-      <div className="chart-title"><span>Signed transfer</span><span>−{result.rangeMt} to +{result.rangeMt} mT</span></div>
+      <div className="chart-title"><span>Per-axis signed transfer</span><span>{result.rangesMt.map((range, index) => `${labels[index]} ±${range}`).join(" · ")} mT</span></div>
       <svg viewBox="0 0 320 112" role="img" aria-label="TMAG5170 signed field to 12-bit result transfer graph">
         <line x1="18" y1="58" x2="302" y2="58" className="chart-grid" />
         <line x1="160" y1="16" x2="160" y2="100" className="chart-grid" />
         <path d="M 18 96 L 302 20" className="chart-line" />
         {result.axes.map((axis, index) => (
           <g key={labels[index]}>
-            <line x1={markerX(axis.fieldMt)} y1="100" x2={markerX(axis.fieldMt)} y2={markerY(axis.code12)} stroke={colors[index]} strokeDasharray="2 3" opacity=".5" />
-            <circle cx={markerX(axis.fieldMt)} cy={markerY(axis.code12)} r="4" fill={colors[index]} />
-            <text x={markerX(axis.fieldMt) + 6} y={markerY(axis.code12) - 5} fill={colors[index]}>{labels[index]}</text>
+            <line x1={markerX(axis.fieldMt, axis.rangeMt)} y1="100" x2={markerX(axis.fieldMt, axis.rangeMt)} y2={markerY(axis.code12)} stroke={colors[index]} strokeDasharray="2 3" opacity=".5" />
+            <circle cx={markerX(axis.fieldMt, axis.rangeMt)} cy={markerY(axis.code12)} r="4" fill={colors[index]} />
+            <text x={markerX(axis.fieldMt, axis.rangeMt) + 6} y={markerY(axis.code12) - 5} fill={colors[index]}>{labels[index]}</text>
           </g>
         ))}
         <text x="18" y="109">−FS</text><text x="151" y="109">0</text><text x="287" y="109">+FS</text>
@@ -758,6 +827,9 @@ function BenchComparisonPlot({ comparisons }: { comparisons: BenchComparison[] }
 }
 
 export default function Simulator() {
+  const [projectName, setProjectName] = useState(DEFAULT_PROJECT_NAME);
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [saveNameDraft, setSaveNameDraft] = useState(DEFAULT_PROJECT_NAME);
   const [magnets, setMagnets] = useState<Magnet[]>(initialMagnets);
   const [softBodies, setSoftBodies] = useState<SoftMagneticBody[]>([]);
   const [sensors, setSensors] = useState<Sensor[]>(initialSensors);
@@ -768,6 +840,8 @@ export default function Simulator() {
   const [showArrows, setShowArrows] = useState(true);
   const [showMeshDebug, setShowMeshDebug] = useState(false);
   const [transformMode, setTransformMode] = useState<"translate" | "rotate">("translate");
+  const [translationSnapMm, setTranslationSnapMm] = useState(DEFAULT_TRANSLATION_SNAP_MM);
+  const [motionEndpoint, setMotionEndpoint] = useState<"start" | "end">("start");
   const [referenceExample, setReferenceExample] = useState<string | null>(null);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
   const [switchStates, setSwitchStates] = useState<Record<string, boolean>>({});
@@ -775,7 +849,7 @@ export default function Simulator() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
   const [materialQuality, setMaterialQuality] = useState<"preview" | "refined">("preview");
-  const [motionTargets, setMotionTargets] = useState<SceneTransforms>(() => captureSceneTransforms(initialMagnets));
+  const [motionTargets, setMotionTargets] = useState<SceneTransforms>(() => captureSceneTransforms([...initialMagnets, ...initialSensors]));
   const [motionSteps, setMotionSteps] = useState(DEFAULT_MOTION_STEPS);
   const [motionFrame, setMotionFrame] = useState(1);
   const [motionStarts, setMotionStarts] = useState<SceneTransforms | null>(null);
@@ -786,10 +860,41 @@ export default function Simulator() {
   const [benchComparisons, setBenchComparisons] = useState<BenchComparison[]>([]);
   const [benchFileName, setBenchFileName] = useState("");
   const [benchBusy, setBenchBusy] = useState(false);
+  const [hasBenchmarkWorkspace, setHasBenchmarkWorkspace] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const saveNameInput = useRef<HTMLInputElement>(null);
   const validationInput = useRef<HTMLInputElement>(null);
+  const benchmarkWorkspace = useRef<BenchmarkWorkspaceSnapshot | null>(null);
   const simulationRequest = useRef(0);
+  const liveSimulationAbort = useRef<AbortController | null>(null);
   const motionAbort = useRef<AbortController | null>(null);
+
+  const startTransforms = useMemo(
+    () => captureSceneTransforms([...magnets, ...softBodies, ...sensors]),
+    [magnets, softBodies, sensors],
+  );
+  const endpointMagnets = useMemo(
+    () => motionEndpoint === "end"
+      ? objectsAtMotionFrame(magnets, startTransforms, motionTargets, motionSteps, motionSteps)
+      : magnets,
+    [magnets, motionEndpoint, motionSteps, motionTargets, startTransforms],
+  );
+  const endpointSoftBodies = useMemo(
+    () => motionEndpoint === "end"
+      ? objectsAtMotionFrame(softBodies, startTransforms, motionTargets, motionSteps, motionSteps)
+      : softBodies,
+    [motionEndpoint, motionSteps, motionTargets, softBodies, startTransforms],
+  );
+  const endpointSensors = useMemo(
+    () => motionEndpoint === "end"
+      ? objectsAtMotionFrame(sensors, startTransforms, motionTargets, motionSteps, motionSteps)
+      : sensors,
+    [motionEndpoint, motionSteps, motionTargets, sensors, startTransforms],
+  );
+  const cachedScene = motionFrames?.[motionFrame - 1] ?? null;
+  const sceneMagnets = cachedScene?.magnets ?? endpointMagnets;
+  const sceneSoftBodies = cachedScene?.softBodies ?? endpointSoftBodies;
+  const sceneSensors = cachedScene?.sensors ?? endpointSensors;
 
   const selected = magnets.find((m) => m.id === selectedId) ?? null;
   const selectedSoftBody = softBodies.find((body) => body.id === selectedId) ?? null;
@@ -799,7 +904,7 @@ export default function Simulator() {
   const selectedMaterial = selected ? getMaterial(selected.materialId) : null;
   const selectedGrade = selected ? getGrade(selected.materialId, selected.gradeId) : null;
   const selectedSoftMaterial = selectedSoftBody ? getSoftMaterial(selectedSoftBody.materialId) : null;
-  const selectedMotionObject = selected ?? selectedSoftBody;
+  const selectedMotionObject = selected ?? selectedSoftBody ?? selectedSensor;
   const selectedMotionTarget = selectedMotionObject
     ? motionTargets[selectedMotionObject.id] ?? { position: selectedMotionObject.position, rotation: selectedMotionObject.rotation }
     : null;
@@ -808,18 +913,28 @@ export default function Simulator() {
     : null;
 
   useEffect(() => {
-    if (motionFrames) return;
+    if (!saveDialogOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      saveNameInput.current?.focus();
+      saveNameInput.current?.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [saveDialogOpen]);
+
+  useEffect(() => {
+    if (motionFrames || motionPreparing) return;
     const requestId = ++simulationRequest.current;
     const controller = new AbortController();
+    liveSimulationAbort.current = controller;
     const busyTimer = window.setTimeout(() => {
       if (requestId === simulationRequest.current) setBusy(true);
     }, 0);
     const timer = window.setTimeout(async () => {
       try {
         const nextSimulation = await requestSimulation({
-          magnets,
-          softBodies,
-          sensors,
+          magnets: sceneMagnets,
+          softBodies: sceneSoftBodies,
+          sensors: sceneSensors,
           plane,
           planeOffset,
           showLines,
@@ -831,7 +946,7 @@ export default function Simulator() {
         setMaterialQuality(nextSimulation.material_solver.quality);
         setSwitchStates((current) => {
           let next = current;
-          sensors.filter((sensor) => sensor.model === "tmag5231-a1c").forEach((sensor) => {
+          sceneSensors.filter((sensor) => sensor.model === "tmag5231-a1c").forEach((sensor) => {
             const field = nextSimulation.sensor_fields[sensor.id]?.local;
             if (!field) return;
             const active = calculateTmag5231(field, current[sensor.id] ?? false).active;
@@ -841,7 +956,7 @@ export default function Simulator() {
         });
         setDualSwitchStates((current) => {
           let next = current;
-          sensors.filter((sensor) => sensor.model === "tmag5133-d5d" || sensor.model === "tmag5134-b5d").forEach((sensor) => {
+          sceneSensors.filter((sensor) => sensor.model === "tmag5133-d5d" || sensor.model === "tmag5134-b5d").forEach((sensor) => {
             const field = nextSimulation.sensor_fields[sensor.id]?.local;
             if (!field) return;
             const previous = current[sensor.id] ?? { positive: false, negative: false };
@@ -858,16 +973,20 @@ export default function Simulator() {
         setError("");
       } catch (cause) {
         if ((cause as Error).name !== "AbortError" && requestId === simulationRequest.current) {
-          setError((cause as Error).message.includes("Failed to fetch")
-            ? "The Magpylib service is not reachable. Start it with start-simulator.ps1."
-            : `Material solve failed: ${(cause as Error).message}`);
+          setError(simulationFailureMessage("Material solve failed", cause));
         }
       } finally {
+        if (liveSimulationAbort.current === controller) liveSimulationAbort.current = null;
         if (requestId === simulationRequest.current) setBusy(false);
       }
     }, 160);
-    return () => { window.clearTimeout(busyTimer); window.clearTimeout(timer); controller.abort(); };
-  }, [magnets, softBodies, sensors, plane, planeOffset, showLines, motionFrames]);
+    return () => {
+      window.clearTimeout(busyTimer);
+      window.clearTimeout(timer);
+      controller.abort();
+      if (liveSimulationAbort.current === controller) liveSimulationAbort.current = null;
+    };
+  }, [sceneMagnets, sceneSoftBodies, sceneSensors, plane, planeOffset, showLines, motionFrames, motionPreparing]);
 
   useEffect(() => {
     if (!motionPlaying || !motionFrames || motionFrame >= motionSteps) return;
@@ -875,8 +994,6 @@ export default function Simulator() {
       const nextFrame = Math.min(motionSteps, motionFrame + 1);
       const frame = motionFrames[nextFrame - 1];
       if (!frame) return;
-      setMagnets(frame.magnets);
-      setSoftBodies(frame.softBodies);
       setSimulation(frame.simulation);
       setMotionFrame(nextFrame);
       if (nextFrame >= motionSteps) setMotionPlaying(false);
@@ -906,7 +1023,9 @@ export default function Simulator() {
   };
 
   const updateMotionTarget = (id: string, patch: Partial<MagnetTransform>) => {
-    const object = magnets.find((item) => item.id === id) ?? softBodies.find((item) => item.id === id);
+    const object = magnets.find((item) => item.id === id)
+      ?? softBodies.find((item) => item.id === id)
+      ?? sensors.find((item) => item.id === id);
     if (!object) return;
     setMotionFrames(null);
     setMotionPlaying(false);
@@ -924,9 +1043,17 @@ export default function Simulator() {
     if (!cached) return;
     setMotionPlaying(false);
     setMotionFrame(nextFrame);
-    setMagnets(cached.magnets);
-    setSoftBodies(cached.softBodies);
     setSimulation(cached.simulation);
+  };
+
+  const showMotionEndpoint = (endpoint: "start" | "end") => {
+    if (motionPreparing) return;
+    setMotionPlaying(false);
+    setMotionFrames(null);
+    setMotionStarts(null);
+    setMotionFrame(1);
+    setMotionProgress(0);
+    setMotionEndpoint(endpoint);
   };
 
   const updateMotionSteps = (value: number) => {
@@ -941,13 +1068,23 @@ export default function Simulator() {
 
   const precomputeMotionSimulation = async (quality: "preview" | "refined") => {
     if (motionPreparing) return;
+    // A scene edit schedules a debounced live solve. Cancel it before starting
+    // the frame sequence so the backend receives one ordered workload instead
+    // of a live solve racing the material solve for frame 1.
+    liveSimulationAbort.current?.abort();
+    liveSimulationAbort.current = null;
+    simulationRequest.current += 1;
+    setBusy(false);
     const startMagnets = motionStarts
       ? objectsAtMotionFrame(magnets, motionStarts, motionTargets, 1, motionSteps)
       : magnets;
     const startSoftBodies = motionStarts
       ? objectsAtMotionFrame(softBodies, motionStarts, motionTargets, 1, motionSteps)
       : softBodies;
-    const starts = motionStarts ?? captureSceneTransforms([...startMagnets, ...startSoftBodies]);
+    const startSensors = motionStarts
+      ? objectsAtMotionFrame(sensors, motionStarts, motionTargets, 1, motionSteps)
+      : sensors;
+    const starts = motionStarts ?? captureSceneTransforms([...startMagnets, ...startSoftBodies, ...startSensors]);
     const controller = new AbortController();
     motionAbort.current = controller;
     setMotionPlaying(false);
@@ -959,30 +1096,30 @@ export default function Simulator() {
       for (let frameNumber = 1; frameNumber <= motionSteps; frameNumber += 1) {
         const frameMagnets = objectsAtMotionFrame(startMagnets, starts, motionTargets, frameNumber, motionSteps);
         const frameSoftBodies = objectsAtMotionFrame(startSoftBodies, starts, motionTargets, frameNumber, motionSteps);
+        const frameSensors = objectsAtMotionFrame(startSensors, starts, motionTargets, frameNumber, motionSteps);
         const frameSimulation = await requestSimulation({
           magnets: frameMagnets,
           softBodies: frameSoftBodies,
-          sensors,
+          sensors: frameSensors,
           plane,
           planeOffset,
           showLines,
           quality,
           signal: controller.signal,
         });
-        frames.push({ magnets: frameMagnets, softBodies: frameSoftBodies, simulation: frameSimulation });
+        frames.push({ magnets: frameMagnets, softBodies: frameSoftBodies, sensors: frameSensors, simulation: frameSimulation });
         setMotionProgress(frameNumber / motionSteps);
       }
       if (controller.signal.aborted) return;
       setMotionStarts(starts);
       setMotionFrames(frames);
       setMotionFrame(1);
-      setMagnets(frames[0].magnets);
-      setSoftBodies(frames[0].softBodies);
       setSimulation(frames[0].simulation);
       setMaterialQuality(quality);
+      setMotionEndpoint("start");
     } catch (cause) {
       if ((cause as Error).name !== "AbortError") {
-        setError(`Motion preparation failed: ${(cause as Error).message}`);
+        setError(simulationFailureMessage("Motion preparation failed", cause));
       }
     } finally {
       if (motionAbort.current === controller) motionAbort.current = null;
@@ -1015,9 +1152,9 @@ export default function Simulator() {
     setBusy(true);
     try {
       const next = await requestSimulation({
-        magnets,
-        softBodies,
-        sensors,
+        magnets: sceneMagnets,
+        softBodies: sceneSoftBodies,
+        sensors: sceneSensors,
         plane,
         planeOffset,
         showLines,
@@ -1027,7 +1164,7 @@ export default function Simulator() {
       setMaterialQuality("refined");
       setError("");
     } catch (cause) {
-      setError(`Refined solve failed: ${(cause as Error).message}`);
+      setError(simulationFailureMessage("Refined solve failed", cause));
     } finally {
       setBusy(false);
     }
@@ -1057,6 +1194,22 @@ export default function Simulator() {
     }
     setSensors((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item));
   };
+
+  const updateViewportMagnetTransform = (id: string, patch: Partial<MagnetTransform>) => {
+    if (motionEndpoint === "end") updateMotionTarget(id, patch);
+    else updateMagnet(id, patch);
+  };
+
+  const updateViewportSoftBodyTransform = (id: string, patch: Partial<MagnetTransform>) => {
+    if (motionEndpoint === "end") updateMotionTarget(id, patch);
+    else updateSoftBody(id, patch);
+  };
+
+  const updateViewportSensorTransform = (id: string, patch: Partial<MagnetTransform>) => {
+    if (motionEndpoint === "end") updateMotionTarget(id, patch);
+    else updateSensor(id, patch);
+  };
+
   const addSensor = () => {
     const id = `sensor-${crypto.randomUUID()}`;
     const index = sensors.length + 1;
@@ -1067,10 +1220,15 @@ export default function Simulator() {
       rotation: [0, 0, 0],
       model: "tmag5170-a1",
       hallRange: 50,
+      hallRanges: [50, 50, 50],
       supplyVoltage: 5,
     };
     invalidateMotionRun();
     setSensors((items) => [...items, next]);
+    setMotionTargets((current) => ({
+      ...current,
+      [id]: { position: [...next.position] as Vec3, rotation: [...next.rotation] as Vec3 },
+    }));
     setSelectedId(id);
   };
   const addMagnet = (shape: Shape) => {
@@ -1171,23 +1329,90 @@ export default function Simulator() {
     setSelectedId("");
   };
 
+  const deleteSensor = (id: string) => {
+    invalidateMotionRun();
+    setSensors((items) => items.filter((item) => item.id !== id));
+    setMotionTargets((current) => Object.fromEntries(Object.entries(current).filter(([objectId]) => objectId !== id)));
+    setSelectedId("");
+  };
+
   const loadReferenceBenchmark = (id: string) => {
     const benchmark = getReferenceBenchmark(id);
     if (!benchmark) return;
+    if (!benchmarkWorkspace.current) {
+      benchmarkWorkspace.current = cloneBenchmarkWorkspace({
+        magnets,
+        softBodies,
+        sensors,
+        selectedId,
+        plane,
+        planeOffset,
+        showLines,
+        showArrows,
+        showMeshDebug,
+        transformMode,
+        translationSnapMm,
+        motionEndpoint,
+        motionTargets,
+        motionSteps,
+        switchStates,
+        dualSwitchStates,
+        referenceExample,
+      });
+      setHasBenchmarkWorkspace(true);
+    }
     const example = instantiateReferenceBenchmark(benchmark);
     const defaultSample = benchmark.samples[benchmark.defaultSample];
     invalidateMotionRun();
+    setSimulation(null);
     setMagnets(example.magnets);
     setSoftBodies([]);
-    setMotionTargets(captureSceneTransforms(example.magnets));
     setSensors(example.sensors);
+    setMotionTargets(captureSceneTransforms([...example.magnets, ...example.sensors]));
+    setMotionEndpoint("start");
     setSelectedId(defaultSample.sensorId ?? benchmark.selectedSensorId);
     setPlane(benchmark.plane);
     setPlaneOffset(benchmark.planeOffset);
     setShowLines(true);
     setShowArrows(true);
+    setShowMeshDebug(false);
+    setSwitchStates({});
+    setDualSwitchStates({});
     setReferenceExample(benchmark.id);
     setError("");
+  };
+
+  const removeReferenceBenchmark = () => {
+    const snapshot = benchmarkWorkspace.current;
+    benchmarkWorkspace.current = null;
+    setHasBenchmarkWorkspace(false);
+    invalidateMotionRun();
+    setSimulation(null);
+    setMaterialQuality("preview");
+    setError("");
+    if (!snapshot) {
+      setReferenceExample(null);
+      return;
+    }
+
+    const restored = cloneBenchmarkWorkspace(snapshot);
+    setMagnets(restored.magnets);
+    setSoftBodies(restored.softBodies);
+    setSensors(restored.sensors);
+    setSelectedId(restored.selectedId);
+    setPlane(restored.plane);
+    setPlaneOffset(restored.planeOffset);
+    setShowLines(restored.showLines);
+    setShowArrows(restored.showArrows);
+    setShowMeshDebug(restored.showMeshDebug);
+    setTransformMode(restored.transformMode);
+    setTranslationSnapMm(restored.translationSnapMm);
+    setMotionEndpoint(restored.motionEndpoint);
+    setMotionTargets(restored.motionTargets);
+    setMotionSteps(restored.motionSteps);
+    setSwitchStates(restored.switchStates);
+    setDualSwitchStates(restored.dualSwitchStates);
+    setReferenceExample(restored.referenceExample);
   };
 
   const setReferenceSweepPosition = (sample: BenchmarkSample) => {
@@ -1203,84 +1428,67 @@ export default function Simulator() {
     setSelectedId(sample.sensorId ?? benchmark.selectedSensorId);
   };
 
-  const exportProject = () => {
+  const downloadProject = (name: string) => {
+    const normalizedName = normalizeProjectName(name);
     const benchmark = getReferenceBenchmark(referenceExample);
-    const reference = benchmark ? { id: benchmark.id } : undefined;
-    const projectMagnets = motionStarts
-      ? objectsAtMotionFrame(magnets, motionStarts, motionTargets, 1, motionSteps)
-      : magnets;
-    const projectSoftBodies = motionStarts
-      ? objectsAtMotionFrame(softBodies, motionStarts, motionTargets, 1, motionSteps)
-      : softBodies;
-    const blob = new Blob([JSON.stringify({
-      version: 7,
-      magnets: projectMagnets,
-      softBodies: projectSoftBodies,
+    const project = createFluxLabProject({
+      projectName: normalizedName,
+      magnets,
+      softBodies,
       sensors,
-      view: { plane, planeOffset },
-      motion: { steps: motionSteps, targets: motionTargets },
-      ...(reference ? { reference } : {}),
-    }, null, 2)], { type: "application/json" });
+      plane,
+      planeOffset,
+      translationSnapMm,
+      motionSteps,
+      motionTargets,
+      motionStarts,
+      referenceId: benchmark?.id,
+    });
+    const blob = new Blob([JSON.stringify(project, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "fluxlab-project.json";
+    link.download = projectDownloadFileName(normalizedName);
     link.click();
     URL.revokeObjectURL(url);
+  };
+
+  const openSaveDialog = () => {
+    setSaveNameDraft(projectName);
+    setSaveDialogOpen(true);
+  };
+
+  const saveNamedProject = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const normalizedName = normalizeProjectName(saveNameDraft);
+    setProjectName(normalizedName);
+    setSaveDialogOpen(false);
+    downloadProject(normalizedName);
   };
 
   const importProject = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
     try {
-      const project = JSON.parse(await file.text());
-      if (!Array.isArray(project.magnets)) throw new Error();
-      const importedSensors = Array.isArray(project.sensors)
-        ? project.sensors
-        : project.sensor && project.sensorEnabled !== false
-          ? [{ id: "sensor-1", name: "Sensor probe 1", ...project.sensor }]
-          : [];
-      const importedMagnets = project.magnets.map((magnet: Partial<Magnet>) => {
-        const settings = normalizeMaterialSettings(magnet);
-        const legacyRemanence = Number.isFinite(magnet.remanence) ? Number(magnet.remanence) : 1200;
-        return {
-          id: magnet.id ?? `magnet-${Date.now()}`,
-          name: magnet.name ?? "Magnet",
-          shape: magnet.shape === "cuboid" ? "cuboid" : "cylinder",
-          position: magnet.position ?? [0, 0, 0],
-          rotation: magnet.rotation ?? [0, 0, 0],
-          dimensions: magnet.dimensions ?? (magnet.shape === "cuboid" ? [5, 4, 3] : [5, 3]),
-          polarity: magnet.polarity === -1 ? -1 : 1,
-          visible: magnet.visible !== false,
-          ...settings,
-          remanence: Number(materialRemanence(settings, legacyRemanence).toFixed(3)),
-        };
-      }) as Magnet[];
-      const importedSoftBodies = normalizeProjectSoftBodies(project);
-      setMagnets(importedMagnets);
-      setSoftBodies(importedSoftBodies);
-      setMotionTargets(normalizeSceneMotionTargets([...importedMagnets, ...importedSoftBodies], project.motion?.targets));
-      setMotionSteps(normalizeMotionSteps(project.motion?.steps));
+      const project = parseFluxLabProjectJson(await file.text(), projectNameFromFileName(file.name));
+      benchmarkWorkspace.current = null;
+      setHasBenchmarkWorkspace(false);
+      setProjectName(project.name);
+      setMagnets(project.magnets);
+      setSoftBodies(project.softBodies);
+      setMotionTargets(project.motion.targets);
+      setMotionSteps(project.motion.steps);
       setMotionStarts(null);
       setMotionFrame(1);
       setMotionPlaying(false);
       setMotionFrames(null);
       setMotionProgress(0);
-      setSensors(importedSensors.map((sensor: Partial<Sensor> & { id?: string; name?: string }) => {
-        const model = normalizeSensorModel(sensor.model);
-        return {
-          id: sensor.id ?? `sensor-${Date.now()}`,
-          name: sensor.name ?? "Sensor probe",
-          position: sensor.position ?? [0, 0, -4],
-          rotation: sensor.rotation ?? [0, 0, 0],
-          model,
-          hallRange: normalizeHallRange(model, sensor.hallRange),
-          supplyVoltage: normalizeDrv5055Supply(sensor.supplyVoltage),
-        };
-      }));
-      setPlane(project.view?.plane ?? "xy");
-      setPlaneOffset(project.view?.planeOffset ?? 0);
-      setSelectedId(importedMagnets[0]?.id ?? importedSoftBodies[0]?.id ?? "");
+      setMotionEndpoint("start");
+      setSensors(project.sensors);
+      setPlane(project.view.plane);
+      setPlaneOffset(project.view.planeOffset);
+      setTranslationSnapMm(project.view.translationSnapMm);
+      setSelectedId(project.magnets[0]?.id ?? project.softBodies[0]?.id ?? project.sensors[0]?.id ?? "");
       setReferenceExample(getReferenceBenchmark(project.reference?.id)?.id ?? null);
     } catch { setError("That file is not a valid FluxLab project."); }
     event.target.value = "";
@@ -1343,6 +1551,7 @@ export default function Simulator() {
           rotation: measurement.sensorRotation,
           model: "tmag5170-a1",
           hallRange: 100,
+          hallRanges: [100, 100, 100],
         };
         const result = await requestSimulation({
           magnets: [fixtureMagnet],
@@ -1373,7 +1582,10 @@ export default function Simulator() {
   const b = activeField?.local ?? [0, 0, 0] as Vec3;
   const bMag = magnitude(b);
   const hallResult = activeSensor?.model === "tmag5170-a1"
-    ? calculateTmag5170(b, normalizeHallRange("tmag5170-a1", activeSensor.hallRange) as Tmag5170Range)
+    ? calculateTmag5170(
+      b,
+      normalizeTmag5170Ranges(activeSensor.hallRanges, activeSensor.hallRange),
+    )
     : null;
   const analogHallResult = activeSensor?.model === "tmag5253"
     ? calculateTmag5253(b, normalizeHallRange("tmag5253", activeSensor.hallRange) as Tmag5253Range)
@@ -1413,11 +1625,15 @@ export default function Simulator() {
     : null;
   const benchmarkTarget = benchmarkSample?.targetFieldMt;
   const benchmarkDifference = benchmarkTarget !== undefined && activeField
-    ? Math.abs(b[2] - benchmarkTarget)
+    ? activeBenchmark?.comparisonMode === "magnitude"
+      ? Math.abs(Math.abs(b[2]) - Math.abs(benchmarkTarget))
+      : Math.abs(b[2] - benchmarkTarget)
     : null;
   const benchmarkPublishedValue = benchmarkTarget === undefined
     ? activeBenchmark?.publishedValue ?? "—"
-    : `${benchmarkTarget > 0 ? "+" : ""}${round(benchmarkTarget, 1)} mT`;
+    : activeBenchmark?.comparisonMode === "magnitude"
+      ? `about ${round(Math.abs(benchmarkTarget), 1)} mT magnitude`
+      : `${activeBenchmark?.badge === "Curve" ? "about " : benchmarkTarget > 0 ? "+" : ""}${round(benchmarkTarget, 1)} mT`;
   const benchmarkFieldValue = !activeField
     ? "Calculating"
     : activeBenchmark?.fieldLabel === "FluxLab Bx / Bz"
@@ -1439,7 +1655,7 @@ export default function Simulator() {
       ? "Resume"
       : motionFrames && motionFrame === motionSteps
         ? "Replay"
-        : "Prepare preview";
+        : motionFrames ? "Play" : "Prepare preview";
   const motionStateLabel = motionPlaying
     ? "Running"
     : motionPreparing
@@ -1447,7 +1663,9 @@ export default function Simulator() {
       : motionFrames && motionFrame === motionSteps
       ? "Complete"
       : motionFrames && motionFrame > 1 ? "Paused"
-        : motionFrames ? "Ready" : "Set targets";
+        : motionFrames ? "Ready" : motionEndpoint === "end" ? "Editing end" : "Editing start";
+  const transformEditingLocked = motionPlaying || motionPreparing || Boolean(motionFrames);
+  const motionObjectCount = magnets.length + softBodies.length + sensors.length;
   const benchValidationLabel = benchComparisons.length === 0
     ? "Bench pending"
     : benchComparisons.every((comparison) => comparison.passes) ? "Bench passed" : "Review failures";
@@ -1458,12 +1676,47 @@ export default function Simulator() {
         <div className="brand-mark">Φ</div>
         <div className="brand">FluxLab</div>
         <div className="tagline">Multi-magnet sensor workspace</div>
+        <div className="project-title" title={projectName}>
+          <span>Project</span>
+          <strong>{projectName}</strong>
+        </div>
         <div className="top-spacer" />
         <div className="status-pill"><span className="status-dot" />{busy ? "Calculating" : simulation?.engine ?? "Physics offline"}</div>
         <button className="secondary-btn" onClick={() => fileInput.current?.click()}>Open</button>
         <input ref={fileInput} type="file" accept="application/json" hidden onChange={importProject} />
-        <button className="primary-btn" onClick={exportProject}>Save project</button>
+        <button className="primary-btn" onClick={openSaveDialog}>Save project</button>
       </header>
+
+      {saveDialogOpen && <div
+        className="save-project-backdrop"
+        onMouseDown={(event) => { if (event.target === event.currentTarget) setSaveDialogOpen(false); }}
+      >
+        <form
+          className="save-project-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="save-project-title"
+          onSubmit={saveNamedProject}
+          onKeyDown={(event) => { if (event.key === "Escape") setSaveDialogOpen(false); }}
+        >
+          <div className="save-project-eyebrow">FluxLab project</div>
+          <h2 id="save-project-title">Name and save this project</h2>
+          <p>The name appears in the workspace header and is stored in the project file.</p>
+          <label htmlFor="save-project-name">Project name</label>
+          <input
+            ref={saveNameInput}
+            id="save-project-name"
+            aria-label="Project name"
+            maxLength={80}
+            value={saveNameDraft}
+            onChange={(event) => setSaveNameDraft(event.target.value)}
+          />
+          <div className="save-project-actions">
+            <button type="button" className="secondary-btn" onClick={() => setSaveDialogOpen(false)}>Cancel</button>
+            <button type="submit" className="primary-btn">Save project</button>
+          </div>
+        </form>
+      </div>}
 
       <div className="workspace">
         <aside className="sidebar left">
@@ -1533,15 +1786,15 @@ export default function Simulator() {
             />
             {motionPreparing && <div className="motion-progress"><i style={{ width: `${motionProgress * 100}%` }} /></div>}
             <div className="motion-actions">
-              <button className="primary-btn" disabled={magnets.length + softBodies.length === 0} onClick={motionPreparing ? cancelMotionPreparation : toggleMotionSimulation}>{motionPreparing ? "Cancel" : motionButtonLabel}</button>
+              <button className="primary-btn" disabled={motionObjectCount === 0} onClick={motionPreparing ? cancelMotionPreparation : toggleMotionSimulation}>{motionPreparing ? "Cancel" : motionButtonLabel}</button>
               <button className="secondary-btn" disabled={!motionFrames || motionPreparing} onClick={resetMotionSimulation}>Reset</button>
             </div>
-            <button className="secondary-btn refine-motion-btn" disabled={motionPreparing || magnets.length + softBodies.length === 0} onClick={() => void precomputeMotionSimulation("refined")}>Refine all frames</button>
+            <button className="secondary-btn refine-motion-btn" disabled={motionPreparing || motionObjectCount === 0} onClick={() => void precomputeMotionSimulation("refined")}>Refine all frames</button>
             <div className="motion-step-actions">
               <button className="secondary-btn" disabled={!motionFrames || motionFrame <= 1} onClick={() => showMotionFrame(motionFrame - 1)}>Previous frame</button>
               <button className="secondary-btn" disabled={!motionFrames || motionFrame >= motionSteps} onClick={() => showMotionFrame(motionFrame + 1)}>Next frame</button>
             </div>
-            <p className="hint">FluxLab solves and caches every magnet and soft-plate frame before smooth playback. Preview is faster; refinement rebuilds the full frame cache.</p>
+            <p className="hint">FluxLab solves and caches every magnet, soft-plate, and sensor transform before smooth playback. Preview is faster; refinement rebuilds the full frame cache.</p>
           </section>
 
           <section className="side-section benchmark-library">
@@ -1558,7 +1811,10 @@ export default function Simulator() {
                 <option key={benchmark.id} value={benchmark.id}>{benchmark.optionLabel}</option>
               ))}
             </select>
-            <p className="hint">Load a reproducible published setup. Direct, geometry-only, and fitted cases are labeled separately.</p>
+            {activeBenchmark && <button className="secondary-btn remove-benchmark-btn" onClick={removeReferenceBenchmark}>
+              {hasBenchmarkWorkspace ? "Remove benchmark and restore workspace" : "Remove benchmark"}
+            </button>}
+            <p className="hint">Load a reproducible published setup. Curve-read, geometry-only, and fitted comparisons are labeled separately.</p>
           </section>
 
           <section className="side-section bench-validation">
@@ -1656,12 +1912,38 @@ export default function Simulator() {
         <section className="center">
           <div className="viewport">
             <div className="canvas-wrap">
-              <MagneticScene magnets={magnets} softBodies={softBodies} sensors={sensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateMagnet(id, { position })} onMagnetRotate={(id, rotation) => updateMagnet(id, { rotation })} onSoftBodyMove={(id, position) => updateSoftBody(id, { position })} onSoftBodyRotate={(id, rotation) => updateSoftBody(id, { rotation })} transformMode={transformMode} transformLocked={motionPlaying || motionPreparing} showArrows={showArrows} showLines={showLines} showMeshDebug={showMeshDebug} />
+              <MagneticScene magnets={sceneMagnets} softBodies={sceneSoftBodies} sensors={sceneSensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateViewportMagnetTransform(id, { position })} onMagnetRotate={(id, rotation) => updateViewportMagnetTransform(id, { rotation })} onSoftBodyMove={(id, position) => updateViewportSoftBodyTransform(id, { position })} onSoftBodyRotate={(id, rotation) => updateViewportSoftBodyTransform(id, { rotation })} onSensorMove={(id, position) => updateViewportSensorTransform(id, { position })} onSensorRotate={(id, rotation) => updateViewportSensorTransform(id, { rotation })} transformMode={transformMode} transformLocked={transformEditingLocked} translationSnapMm={translationSnapMm} showArrows={showArrows} showLines={showLines} showMeshDebug={showMeshDebug} />
             </div>
             <div className="view-toolbar">
-              <button disabled={motionPlaying || motionPreparing} className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
-              <button disabled={motionPlaying || motionPreparing} className={transformMode === "rotate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("rotate")}>Rotate</button>
+              <button disabled={transformEditingLocked} className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
+              <button disabled={transformEditingLocked} className={transformMode === "rotate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("rotate")}>Rotate</button>
               {motionFrames && <span className="motion-viewport-frame">Frame {motionFrame} / {motionSteps}</span>}
+            </div>
+            <div className="viewport-settings">
+              <div className="endpoint-toolbar" role="group" aria-label="Motion transform view">
+                <span className="snap-label">Motion pose</span>
+                <div className="endpoint-toggle">
+                  <button className={motionEndpoint === "start" && !motionFrames ? "active" : ""} aria-pressed={motionEndpoint === "start" && !motionFrames} disabled={motionPreparing} onClick={() => showMotionEndpoint("start")}>Start</button>
+                  <button className={motionEndpoint === "end" && !motionFrames ? "active" : ""} aria-pressed={motionEndpoint === "end" && !motionFrames} disabled={motionPreparing} onClick={() => showMotionEndpoint("end")}>End</button>
+                </div>
+              </div>
+              <div className="snap-toolbar">
+                <span className="snap-label">Move step</span>
+                <div className="field-unit">
+                  <EditableNumberInput
+                    ariaLabel="Move drag increment"
+                    disabled={transformEditingLocked}
+                    min={0.01}
+                    max={100}
+                    normalize={normalizeTranslationSnapMm}
+                    precision={2}
+                    step={0.1}
+                    value={translationSnapMm}
+                    onCommit={setTranslationSnapMm}
+                  />
+                  <span>mm</span>
+                </div>
+              </div>
             </div>
             {error && <div className="error-banner">{error}</div>}
             <div className="legend">
@@ -1699,7 +1981,7 @@ export default function Simulator() {
                         <b>{["X", "Y", "Z"][index]}</b><span>{round(axis.fieldMt, 3)} mT</span><span>{axis.code12}</span><code>{axis.hex}</code>
                       </div>)}
                     </div>
-                    <div className="model-foot">Fast 12-bit mode · {round(hallResult.lsbUt, 2)} µT/code · signed two’s complement</div>
+                    <div className="model-foot">Fast 12-bit mode · {hallResult.axes.map((axis, index) => `${["X", "Y", "Z"][index]} ${round(axis.lsbUt, 2)}`).join(" / ")} µT/code · signed two’s complement</div>
                   </div>
                   <HallTransferChart result={hallResult} />
                 </div>
@@ -1885,8 +2167,8 @@ export default function Simulator() {
               </section>
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 9 }}>Current / start transform</div>
-                <TripleInput disabled={motionPlaying || motionPreparing} label="Position" value={selected.position} unit="mm" onChange={(position) => updateMagnet(selected.id, { position })} />
-                <TripleInput disabled={motionPlaying || motionPreparing} label="Rotation" value={selected.rotation} unit="°" onChange={(rotation) => updateMagnet(selected.id, { rotation })} />
+                <TripleInput disabled={transformEditingLocked} label="Position" value={selected.position} unit="mm" onChange={(position) => updateMagnet(selected.id, { position })} />
+                <TripleInput disabled={transformEditingLocked} label="Rotation" value={selected.rotation} unit="°" onChange={(rotation) => updateMagnet(selected.id, { rotation })} />
               </section>
               {selectedMotionTarget && (
                 <section className="side-section motion-target-section">
@@ -1894,12 +2176,12 @@ export default function Simulator() {
                     <span className="section-title">End transform</span>
                     <button
                       className="icon-btn"
-                      disabled={motionPlaying || motionPreparing}
+                      disabled={transformEditingLocked}
                       onClick={() => updateMotionTarget(selected.id, { position: [...selected.position] as Vec3, rotation: [...selected.rotation] as Vec3 })}
                     >Use current</button>
                   </div>
-                  <TripleInput disabled={motionPlaying || motionPreparing} label="End position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selected.id, { position })} />
-                  <TripleInput disabled={motionPlaying || motionPreparing} label="End rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selected.id, { rotation })} />
+                  <TripleInput disabled={transformEditingLocked} label="End position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selected.id, { position })} />
+                  <TripleInput disabled={transformEditingLocked} label="End rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selected.id, { rotation })} />
                   <p className="hint">This magnet moves and rotates linearly from its captured start to these values while all other magnets follow their own targets.</p>
                 </section>
               )}
@@ -1981,13 +2263,13 @@ export default function Simulator() {
 
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 9 }}>Current / start transform</div>
-                <TripleInput disabled={motionPlaying || motionPreparing} label="Position" value={selectedSoftBody.position} unit="mm" onChange={(position) => updateSoftBody(selectedSoftBody.id, { position })} />
-                <TripleInput disabled={motionPlaying || motionPreparing} label="Rotation" value={selectedSoftBody.rotation} unit="°" onChange={(rotation) => updateSoftBody(selectedSoftBody.id, { rotation })} />
+                <TripleInput disabled={transformEditingLocked} label="Position" value={selectedSoftBody.position} unit="mm" onChange={(position) => updateSoftBody(selectedSoftBody.id, { position })} />
+                <TripleInput disabled={transformEditingLocked} label="Rotation" value={selectedSoftBody.rotation} unit="°" onChange={(rotation) => updateSoftBody(selectedSoftBody.id, { rotation })} />
               </section>
               {selectedMotionTarget && <section className="side-section motion-target-section">
-                <div className="section-head"><span className="section-title">End transform</span><button className="icon-btn" disabled={motionPlaying || motionPreparing} onClick={() => updateMotionTarget(selectedSoftBody.id, { position: [...selectedSoftBody.position] as Vec3, rotation: [...selectedSoftBody.rotation] as Vec3 })}>Use current</button></div>
-                <TripleInput disabled={motionPlaying || motionPreparing} label="End position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selectedSoftBody.id, { position })} />
-                <TripleInput disabled={motionPlaying || motionPreparing} label="End rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selectedSoftBody.id, { rotation })} />
+                <div className="section-head"><span className="section-title">End transform</span><button className="icon-btn" disabled={transformEditingLocked} onClick={() => updateMotionTarget(selectedSoftBody.id, { position: [...selectedSoftBody.position] as Vec3, rotation: [...selectedSoftBody.rotation] as Vec3 })}>Use current</button></div>
+                <TripleInput disabled={transformEditingLocked} label="End position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selectedSoftBody.id, { position })} />
+                <TripleInput disabled={transformEditingLocked} label="End rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selectedSoftBody.id, { rotation })} />
                 <p className="hint">The plate moves independently while FluxLab resolves its induced magnetization at every prepared frame.</p>
               </section>}
 
@@ -2005,9 +2287,22 @@ export default function Simulator() {
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 10 }}>Sensor model</div>
                 <div className="field" style={{ marginBottom: 9 }}><label>Name</label><input value={selectedSensor.name} onChange={(e) => updateSensor(selectedSensor.id, { name: e.target.value })} /></div>
-                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => { const model = e.target.value as SensorModelId; updateSensor(selectedSensor.id, { model, hallRange: defaultHallRange(model), supplyVoltage: normalizeDrv5055Supply(selectedSensor.supplyVoltage) }); }}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
+                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => { const model = e.target.value as SensorModelId; updateSensor(selectedSensor.id, { model, hallRange: defaultHallRange(model), hallRanges: model === "tmag5170-a1" ? [50, 50, 50] : undefined, supplyVoltage: normalizeDrv5055Supply(selectedSensor.supplyVoltage) }); }}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
                 <div style={{ marginTop: 10 }}><div className="object-name">{sensorModel.technology}</div><div className="object-meta" style={{ marginTop: 4 }}>{sensorModel.detail}</div></div>
-                {selectedSensor.model === "tmag5170-a1" && <div className="field" style={{ marginTop: 10 }}><label>Magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="25">±25 mT</option><option value="50">±50 mT</option><option value="100">±100 mT</option></select></div>}
+                {selectedSensor.model === "tmag5170-a1" && <div style={{ marginTop: 10 }}>
+                  <label className="field-label">Per-axis magnetic range</label>
+                  <div className="field-row">
+                    {(["X", "Y", "Z"] as const).map((axis, index) => {
+                      const ranges = normalizeTmag5170Ranges(selectedSensor.hallRanges, selectedSensor.hallRange);
+                      return <div className="field" key={axis}><label>{axis}</label><select aria-label={`${axis} magnetic range`} value={ranges[index]} onChange={(event) => {
+                        const hallRanges = [...ranges] as Tmag5170Ranges;
+                        hallRanges[index] = Number(event.target.value) as Tmag5170Range;
+                        updateSensor(selectedSensor.id, { hallRange: hallRanges[0], hallRanges });
+                      }}><option value="25">±25</option><option value="50">±50</option><option value="100">±100</option></select></div>;
+                    })}
+                  </div>
+                  <p className="hint" style={{ marginTop: 6 }}>TMAG5170 permits X, Y, and Z to use independent full-scale ranges.</p>
+                </div>}
                 {selectedSensor.model === "tmag5253" && <div className="field" style={{ marginTop: 10 }}><label>Device option / magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="20">BA1 · ±20 mT</option><option value="40">BA2 · ±40 mT</option><option value="80">BA3 · ±80 mT</option><option value="160">BA4 · ±160 mT</option></select></div>}
                 {selectedSensor.model === "drv5055-a3" && <>
                   <div className="field" style={{ marginTop: 10 }}><label>Device option / magnetic range</label><select aria-label="Magnetic range" value={selectedSensor.hallRange} onChange={(e) => updateSensor(selectedSensor.id, { hallRange: Number(e.target.value) as HallRange })}><option value="21">A1 · ±21 mT</option><option value="42">A2 · ±42 mT</option><option value="85">A3 · ±85 mT</option><option value="169">A4 · ±169 mT</option></select></div>
@@ -2016,9 +2311,16 @@ export default function Simulator() {
                 <div style={{ marginTop: 8 }}><a className="datasheet-link" href={sensorModel.source} target="_blank" rel="noreferrer">Open source datasheet ↗</a></div>
               </section>
               <section className="side-section">
-                <TripleInput disabled={motionPlaying || motionPreparing} label="Package center position" value={selectedSensor.position} unit="mm" onChange={(position) => updateSensor(selectedSensor.id, { position })} />
-                <TripleInput disabled={motionPlaying || motionPreparing} label="Package rotation" value={selectedSensor.rotation} unit="°" onChange={(rotation) => updateSensor(selectedSensor.id, { rotation })} />
+                <div className="section-title" style={{ marginBottom: 9 }}>Start transform</div>
+                <TripleInput disabled={transformEditingLocked} label="Package center position" value={selectedSensor.position} unit="mm" onChange={(position) => updateSensor(selectedSensor.id, { position })} />
+                <TripleInput disabled={transformEditingLocked} label="Package rotation" value={selectedSensor.rotation} unit="°" onChange={(rotation) => updateSensor(selectedSensor.id, { rotation })} />
               </section>
+              {selectedMotionTarget && <section className="side-section motion-target-section">
+                <div className="section-head"><span className="section-title">End transform</span><button className="icon-btn" disabled={transformEditingLocked} onClick={() => updateMotionTarget(selectedSensor.id, { position: [...selectedSensor.position] as Vec3, rotation: [...selectedSensor.rotation] as Vec3 })}>Use start</button></div>
+                <TripleInput disabled={transformEditingLocked} label="End package position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selectedSensor.id, { position })} />
+                <TripleInput disabled={transformEditingLocked} label="End package rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selectedSensor.id, { rotation })} />
+                <p className="hint">The probe can move independently; FluxLab samples its interpolated sensing site at every prepared frame.</p>
+              </section>}
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Mechanical model</div>
                 <div className="mechanical-grid"><span>Package</span><b>{sensorModel.packageName}</b><span>Body</span><b>{sensorModel.bodyMm.join(" × ")} mm</b><span>{sensorModel.packageStyle === "no-lead" ? "Pad span" : "Lead span"}</span><b>{sensorModel.leadSpanMm} mm</b><span>Active site{sensorModel.sensingOffsetsMm ? "s" : " offset"}</span><b>{sensorModel.sensingOffsetsMm ? `${sensorModel.sensingOffsetsMm.length} sites` : `${sensorModel.sensingOffsetMm.map((value) => round(value, 2)).join(", ")} mm`}</b></div>
@@ -2036,7 +2338,7 @@ export default function Simulator() {
                 {selectedSensor.model === "ct130" && <p className="hint">The ideal full-bridge model uses only local Bz and the short-form datasheet’s 0.08 mV/V/G sensitivity magnitude. Because that public sheet does not define output polarity, FluxLab uses the explicit convention +Bz → positive Vdiff. The model clips at ±150 mT because Allegro does not disclose a saturation or absolute-maximum field there.</p>}
                 {selectedSensor.model === "tad2141" && <p className="hint">Angle and ideal internal bridge values use atan2(By, Bx). The ±0.2° normal-range or ±0.7° extended-range limit is reported, not injected as random error.</p>}
                 {selectedSensor.model === "tas8240-baaa" && <p className="hint">Magpylib samples both physical dies. Bridge 1 (COS1) and bridge 2 (SIN2) use site 1; bridge 3 (COS3) and bridge 4 (SIN4) use site 2. Together they form two redundant angle pairs, and the package readout is their vector-field mean.</p>}
-                <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 10 }} onClick={() => { invalidateMotionRun(); setSensors((items) => items.filter((item) => item.id !== selectedSensor.id)); setSelectedId(""); }}>Delete sensor</button>
+                <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 10 }} onClick={() => deleteSensor(selectedSensor.id)}>Delete sensor</button>
               </section>
             </>
           ) : (

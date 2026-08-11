@@ -1,0 +1,233 @@
+import {
+  materialRemanence,
+  normalizeMaterialSettings,
+} from "./magnet-materials.ts";
+import {
+  normalizeDrv5055Supply,
+  normalizeHallRange,
+  normalizeSensorModel,
+  normalizeTmag5170Ranges,
+} from "./sensor-models.ts";
+import {
+  normalizeMotionSteps,
+  normalizeSceneMotionTargets,
+  objectsAtMotionFrame,
+} from "./motion-simulation.ts";
+import {
+  normalizeProjectSoftBodies,
+} from "./soft-magnetic-materials.ts";
+import type { Magnet, Sensor } from "./reference-benchmarks.ts";
+import type { SceneTransforms } from "./motion-simulation.ts";
+import type { SoftMagneticBody } from "./soft-magnetic-materials.ts";
+
+export const PROJECT_FILE_VERSION = 7;
+export const DEFAULT_TRANSLATION_SNAP_MM = 0.5;
+export const DEFAULT_PROJECT_NAME = "Untitled";
+export const MAX_PROJECT_NAME_LENGTH = 80;
+
+export type ProjectPlane = "xy" | "xz" | "yz";
+
+export type FluxLabProjectFile = {
+  version: typeof PROJECT_FILE_VERSION;
+  name: string;
+  magnets: Magnet[];
+  softBodies: SoftMagneticBody[];
+  sensors: Sensor[];
+  view: {
+    plane: ProjectPlane;
+    planeOffset: number;
+    translationSnapMm: number;
+  };
+  motion: {
+    steps: number;
+    targets: SceneTransforms;
+  };
+  reference?: { id: string };
+};
+
+export type FluxLabProjectState = Omit<FluxLabProjectFile, "version"> & {
+  sourceVersion: number | null;
+};
+
+type ProjectSource = {
+  version?: unknown;
+  name?: unknown;
+  magnets?: unknown;
+  softBodies?: unknown;
+  sensors?: unknown;
+  sensor?: unknown;
+  sensorEnabled?: unknown;
+  view?: unknown;
+  motion?: unknown;
+  reference?: unknown;
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> => (
+  value !== null && typeof value === "object" && !Array.isArray(value)
+);
+
+const finiteNumber = (value: unknown, fallback: number) => {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : fallback;
+};
+
+const normalizePlane = (value: unknown): ProjectPlane => (
+  value === "xz" || value === "yz" ? value : "xy"
+);
+
+export const normalizeProjectName = (value: unknown, fallback = DEFAULT_PROJECT_NAME) => {
+  const normalizedFallback = typeof fallback === "string" && fallback.trim()
+    ? fallback.trim().replace(/\s+/g, " ")
+    : DEFAULT_PROJECT_NAME;
+  if (typeof value !== "string") return normalizedFallback.slice(0, MAX_PROJECT_NAME_LENGTH);
+  const withoutExtension = value.trim().replace(/\s+/g, " ").replace(/(?:\.fluxlab)?\.json$/i, "").trim();
+  return (withoutExtension || normalizedFallback).slice(0, MAX_PROJECT_NAME_LENGTH).trim() || DEFAULT_PROJECT_NAME;
+};
+
+export const projectNameFromFileName = (fileName: string) => normalizeProjectName(
+  fileName.replace(/^.*[\\/]/, ""),
+);
+
+export const projectDownloadFileName = (projectName: string) => {
+  const safeName = normalizeProjectName(projectName)
+    .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "-")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  return `${safeName || DEFAULT_PROJECT_NAME}.json`;
+};
+
+export const normalizeTranslationSnapMm = (value: unknown) => {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return DEFAULT_TRANSLATION_SNAP_MM;
+  return Math.min(100, Math.max(0.01, numeric));
+};
+
+export function createFluxLabProject({
+  projectName,
+  magnets,
+  softBodies,
+  sensors,
+  plane,
+  planeOffset,
+  translationSnapMm,
+  motionSteps,
+  motionTargets,
+  motionStarts,
+  referenceId,
+}: {
+  projectName: string;
+  magnets: Magnet[];
+  softBodies: SoftMagneticBody[];
+  sensors: Sensor[];
+  plane: ProjectPlane;
+  planeOffset: number;
+  translationSnapMm: number;
+  motionSteps: number;
+  motionTargets: SceneTransforms;
+  motionStarts?: SceneTransforms | null;
+  referenceId?: string | null;
+}): FluxLabProjectFile {
+  const projectMagnets = motionStarts
+    ? objectsAtMotionFrame(magnets, motionStarts, motionTargets, 1, motionSteps)
+    : magnets;
+  const projectSoftBodies = motionStarts
+    ? objectsAtMotionFrame(softBodies, motionStarts, motionTargets, 1, motionSteps)
+    : softBodies;
+
+  return {
+    version: PROJECT_FILE_VERSION,
+    name: normalizeProjectName(projectName),
+    magnets: projectMagnets,
+    softBodies: projectSoftBodies,
+    sensors,
+    view: {
+      plane,
+      planeOffset,
+      translationSnapMm: normalizeTranslationSnapMm(translationSnapMm),
+    },
+    motion: {
+      steps: normalizeMotionSteps(motionSteps),
+      targets: motionTargets,
+    },
+    ...(referenceId ? { reference: { id: referenceId } } : {}),
+  };
+}
+
+export function parseFluxLabProject(value: unknown, fallbackName = DEFAULT_PROJECT_NAME): FluxLabProjectState {
+  if (!isRecord(value)) throw new Error("Project root must be an object.");
+  const project = value as ProjectSource;
+  if (!Array.isArray(project.magnets)) throw new Error("Project magnets must be an array.");
+
+  const importedSensorRecords = Array.isArray(project.sensors)
+    ? project.sensors
+    : isRecord(project.sensor) && project.sensorEnabled !== false
+      ? [{ id: "sensor-1", name: "Sensor probe 1", ...project.sensor }]
+      : [];
+
+  const importedMagnets = project.magnets.map((record) => {
+    const magnet = isRecord(record) ? record : {};
+    const settings = normalizeMaterialSettings(magnet);
+    const legacyRemanence = Number.isFinite(magnet.remanence) ? Number(magnet.remanence) : 1200;
+    const shape = magnet.shape === "cuboid" ? "cuboid" : "cylinder";
+    return {
+      id: typeof magnet.id === "string" ? magnet.id : `magnet-${Date.now()}`,
+      name: typeof magnet.name === "string" ? magnet.name : "Magnet",
+      shape,
+      position: (magnet.position ?? [0, 0, 0]) as Magnet["position"],
+      rotation: (magnet.rotation ?? [0, 0, 0]) as Magnet["rotation"],
+      dimensions: (magnet.dimensions ?? (shape === "cuboid" ? [5, 4, 3] : [5, 3])) as number[],
+      polarity: magnet.polarity === -1 ? -1 : 1,
+      visible: magnet.visible !== false,
+      ...settings,
+      remanence: Number(materialRemanence(settings, legacyRemanence).toFixed(3)),
+    } as Magnet;
+  });
+
+  const importedSoftBodies = normalizeProjectSoftBodies(project);
+  const importedSensors = importedSensorRecords.map((record) => {
+    const sensor = isRecord(record) ? record : {};
+    const model = normalizeSensorModel(sensor.model);
+    return {
+      id: typeof sensor.id === "string" ? sensor.id : `sensor-${Date.now()}`,
+      name: typeof sensor.name === "string" ? sensor.name : "Sensor probe",
+      position: (sensor.position ?? [0, 0, -4]) as Sensor["position"],
+      rotation: (sensor.rotation ?? [0, 0, 0]) as Sensor["rotation"],
+      model,
+      hallRange: normalizeHallRange(model, sensor.hallRange),
+      ...(model === "tmag5170-a1" ? {
+        hallRanges: normalizeTmag5170Ranges(sensor.hallRanges, sensor.hallRange),
+      } : {}),
+      ...(model === "drv5055-a3" ? {
+        supplyVoltage: normalizeDrv5055Supply(sensor.supplyVoltage),
+      } : {}),
+    } as Sensor;
+  });
+
+  const view = isRecord(project.view) ? project.view : {};
+  const motion = isRecord(project.motion) ? project.motion : {};
+  const reference = isRecord(project.reference) ? project.reference : {};
+  const objects = [...importedMagnets, ...importedSoftBodies, ...importedSensors];
+  const sourceVersion = Number(project.version);
+
+  return {
+    sourceVersion: Number.isFinite(sourceVersion) ? sourceVersion : null,
+    name: normalizeProjectName(project.name, fallbackName),
+    magnets: importedMagnets,
+    softBodies: importedSoftBodies,
+    sensors: importedSensors,
+    view: {
+      plane: normalizePlane(view.plane),
+      planeOffset: finiteNumber(view.planeOffset, 0),
+      translationSnapMm: normalizeTranslationSnapMm(view.translationSnapMm),
+    },
+    motion: {
+      steps: normalizeMotionSteps(motion.steps),
+      targets: normalizeSceneMotionTargets(objects, motion.targets),
+    },
+    ...(typeof reference.id === "string" ? { reference: { id: reference.id } } : {}),
+  };
+}
+
+export const parseFluxLabProjectJson = (text: string, fallbackName = DEFAULT_PROJECT_NAME) => (
+  parseFluxLabProject(JSON.parse(text), fallbackName)
+);

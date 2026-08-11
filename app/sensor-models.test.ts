@@ -14,6 +14,7 @@ import {
   calculateTmr2584,
   normalizeDrv5055Supply,
   normalizeHallRange,
+  normalizeTmag5170Ranges,
   normalizeSensorModel,
   SENSOR_MODELS,
 } from "./sensor-models.ts";
@@ -38,6 +39,16 @@ test("TMAG5170 returns signed fast-mode codes and a two's-complement register", 
 test("TMAG5170 applies the selected full-scale range", () => {
   assert.equal(calculateTmag5170([12.5, 0, 0], 25).axes[0].code12, 1024);
   assert.equal(calculateTmag5170([50, 0, 0], 100).axes[0].code12, 1024);
+});
+
+test("TMAG5170 applies independent X, Y, and Z full-scale ranges", () => {
+  const result = calculateTmag5170([12.5, 25, 50], [25, 50, 100]);
+
+  assert.deepEqual(result.rangesMt, [25, 50, 100]);
+  assert.deepEqual(result.axes.map((axis) => axis.code12), [1024, 1024, 1024]);
+  assert.deepEqual(result.axes.map((axis) => axis.lsbUt), [25_000 / 2048, 50_000 / 2048, 100_000 / 2048]);
+  assert.deepEqual(normalizeTmag5170Ranges(undefined, 25), [25, 25, 25]);
+  assert.deepEqual(normalizeTmag5170Ranges([25, 50, 100], 50), [25, 50, 100]);
 });
 
 test("TAD2141 encodes XY angle and classifies datasheet field regions", () => {

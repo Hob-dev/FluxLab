@@ -10,7 +10,7 @@
     "build": "npx -y node@22 node_modules/vinext/dist/cli.js build",
     "start": "npx -y node@22 node_modules/vinext/dist/cli.js start",
     "test": "npm run test:models && npm run build",
-    "test:models": "npx -y node@22 --test app/sensor-models.test.ts app/magnet-materials.test.ts app/soft-magnetic-materials.test.ts app/motion-simulation.test.ts app/bench-validation.test.ts",
+    "test:models": "npx -y node@22 --test app/sensor-models.test.ts app/magnet-materials.test.ts app/soft-magnetic-materials.test.ts app/motion-simulation.test.ts app/bench-validation.test.ts app/reference-benchmarks.test.ts app/benchmark-session.test.ts app/project-file.test.ts",
     "test:sensors": "npx -y node@22 --test app/sensor-models.test.ts",
     "lint": "npx -y node@22 node_modules/eslint/bin/eslint.js app --ignore-pattern dist --ignore-pattern .next --ignore-pattern .vinext",
     "db:generate": "drizzle-kit generate"

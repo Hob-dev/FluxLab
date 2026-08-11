@@ -139,7 +139,7 @@ class SensorSamplingTests(TestCase):
             np.mean([channel["global"] for channel in field["channel_fields"]], axis=0),
         )
 
-    def test_ti_tmag5253_slide_by_reference_is_close_to_published_peak_field(self):
+    def test_ti_tmag5253_slide_by_reference_is_close_to_figure_9_6_peak(self):
         sensor = Sensor(
             id="tmag5253",
             name="TI TMAG5253 BA3 reference sensor",
@@ -167,9 +167,11 @@ class SensorSamplingTests(TestCase):
             peak_fields.append(simulate(request)["sensor_fields"]["tmag5253"]["local"][2])
 
         np.testing.assert_allclose(peak_fields, [-66.197, 66.197], atol=0.05)
-        self.assertTrue(all(abs(abs(field) - 80) / 80 < 0.2 for field in peak_fields))
+        # Figure 9-6 visually peaks at about 72 mT. Table 9-2's +/-80 mT
+        # value is the design maximum, not an exact sampled curve point.
+        self.assertTrue(all(abs(abs(field) - 72) / 72 < 0.1 for field in peak_fields))
 
-    def test_ti_tmag5253_head_on_reference_uses_published_endpoint_geometry(self):
+    def test_ti_tmag5253_head_on_reference_tracks_figure_9_9_curve(self):
         sensor = Sensor(
             id="tmag5253",
             name="TI TMAG5253 BA3 head-on sensor",
@@ -179,7 +181,7 @@ class SensorSamplingTests(TestCase):
         )
 
         fields = []
-        for magnet_center_z in (12.7, 7.7):
+        for magnet_center_z in (12.7, 10.2, 7.7):
             magnet = Magnet(
                 id="magnet",
                 name="TI 5 mm N45 head-on magnet",
@@ -196,9 +198,12 @@ class SensorSamplingTests(TestCase):
             request = SimulationRequest(magnets=[magnet], sensors=[sensor], field_lines=False)
             fields.append(simulate(request)["sensor_fields"]["tmag5253"]["local"][2])
 
-        np.testing.assert_allclose(fields, [13.182, 57.950], atol=0.05)
-        self.assertLess(abs(fields[0] - 13) / 13, 0.02)
-        self.assertLess(abs(fields[1] - 80) / 80, 0.3)
+        np.testing.assert_allclose(fields, [13.182, 25.367, 57.950], atol=0.05)
+        # Figure 9-9 visually reads about 13, 24, and 56 mT at the three
+        # gaps. Table 9-3 says 80 to 13 mT, but its 5 mm number conflicts
+        # with the application curve and is not treated as a plotted point.
+        for field, curve_read in zip(fields, (13, 24, 56)):
+            self.assertLess(abs(field - curve_read) / curve_read, 0.07)
 
     def test_ti_drv5055_fitted_reference_reproduces_published_maximum(self):
         sensor = Sensor(
@@ -259,6 +264,17 @@ class SensorSamplingTests(TestCase):
         np.testing.assert_allclose(np.diff(centers[:, 0]), [25, 25, 25], atol=1e-10)
         self.assertAlmostEqual(centers[0, 2] - (magnet.position[2] + 1.5), 15.2)
         self.assertAlmostEqual(fields["sensor-1"]["local"][2], 34.846, places=3)
+
+        magnet.position[0] = -50
+        endpoint_fields = simulate(SimulationRequest(
+            magnets=[magnet], sensors=sensors, field_lines=False,
+        ))["sensor_fields"]
+        self.assertAlmostEqual(endpoint_fields["sensor-1"]["local"][0], 16.658, places=3)
+        # TI Figure 4-6 is plot-only. Its observed peaks are approximately
+        # 29 mT on Z and 14 mT magnitude on X; keep this as a loose trend
+        # check rather than presenting curve readings as tabulated truth.
+        self.assertLess(abs(fields["sensor-1"]["local"][2] - 29) / 29, 0.25)
+        self.assertLess(abs(abs(endpoint_fields["sensor-1"]["local"][0]) - 14) / 14, 0.25)
 
 
 class SoftMagneticMaterialTests(TestCase):

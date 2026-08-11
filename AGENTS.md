@@ -24,8 +24,10 @@ The Python service is authoritative for magnetic-field values. The frontend conv
 ├── app/
 │   ├── simulator.tsx          # Main client UI, scene state, 3D rendering, sensor panels
 │   ├── reference-benchmarks.ts # Benchmark geometry, provenance, and sweep definitions
-│   ├── motion-simulation.ts   # Multi-magnet frame interpolation and motion normalization
+│   ├── motion-simulation.ts   # Magnet, soft-body, and sensor frame interpolation and normalization
 │   ├── motion-simulation.test.ts # Node tests for concurrent start/end transforms
+│   ├── project-file.ts        # Named version-7 save/open codec and legacy migration
+│   ├── project-file.test.ts   # Project round-trip, naming, and migration tests
 │   ├── magnet-materials.ts    # Manufacturer magnet grades and temperature/remanence model
 │   ├── magnet-materials.test.ts # Node tests for catalog integrity and temperature math
 │   ├── sensor-models.ts       # Datasheet definitions and deterministic transfer functions
@@ -141,13 +143,14 @@ Changing these limits can make live editing noticeably slower. Measure response 
 
 `app/simulator.tsx` contains the main product UI. Reusable benchmark definitions and scene records live in `app/reference-benchmarks.ts`.
 
-`app/motion-simulation.ts` owns deterministic multi-magnet motion interpolation. A run captures every magnet's current position and XYZ Euler rotation as frame 1, then linearly interpolates all magnets to their independent end transforms; the final requested frame reaches every target exactly. Playback advances only after the current Magpylib solve completes, so the field visualization and sensor readouts correspond to the visible frame. Sensors remain stationary observers. Project motion data is UI state and does not change the backend API schema.
+`app/motion-simulation.ts` owns deterministic scene-object motion interpolation. The viewport has a Start/End pose switch: Start edits the canonical transforms and End projects every object's motion target into the scene, so the same gizmos can edit either endpoint. A run captures each permanent magnet, soft plate, and sensor package as frame 1, then linearly interpolates all objects to their independent end transforms; the final requested frame reaches every target exactly. Playback advances through cached per-frame solves, so the geometry, field visualization, sensing-center positions, and sensor readouts correspond to the same visible frame. Project motion data is UI state and does not change the backend API schema.
 
 - `magnets` and `sensors` are independent arrays.
 - Object IDs identify list items, selected objects, API results, and saved project records.
 - Selecting a sensor changes the bottom readout to that sensor. If no sensor is selected, the first sensor is used. If none exist, the readout shows dashes.
 - New probes are offset in Y so they do not initially overlap.
 - Clicking a sensor package in 3D or its scene-list entry selects it.
+- Selected sensors use the same directly attached Move/Rotate gizmo and millimetre translation snap as magnets and soft plates. Sensor start/end transforms are interpolated during prepared motion playback, and the backend samples the transformed sensing sites at every frame.
 
 `app/magnet-materials.ts` is the authoritative frontend catalog for magnet selection. It contains manufacturer-sourced grades for sintered NdFeB, SmCo, compression-bonded NdFeB, AlNiCo, ceramic ferrite, and rubber/flexible ferrite. Each grade records the published remanence range, normal coercivity HcB, intrinsic coercivity HcJ/Hci, reversible Br temperature coefficient, continuous working-temperature limit, reference temperature, provenance URL, and whether the values are a range or typical-only.
 
@@ -161,7 +164,7 @@ The calculated millitesla value is stored in each magnet's `remanence` field and
 
 `app/sensor-models.ts` contains the ten currently qualified part models:
 
-- TI TMAG5170 A1: three-axis Hall field model; selectable ±25/±50/±100 mT range; signed fast-mode 12-bit codes stored in the upper bits of a 16-bit two's-complement result; DGK VSSOP-8 body/lead envelope; and the datasheet Hall-center location.
+- TI TMAG5170 A1: three-axis Hall field model; independently selectable X/Y/Z ±25/±50/±100 mT ranges; signed fast-mode 12-bit codes stored in the upper bits of a 16-bit two's-complement result; DGK VSSOP-8 body/lead envelope; and the datasheet Hall-center location.
 - TI TMAG5253 BA: low-power Z-axis linear Hall model; 3.3 V ratiometric output; selectable BA1/BA2/BA3/BA4 ±20/±40/±80/±160 mT ranges; output headroom; and the centered X2SON-4 Hall-element depth.
 - TI TMAG5231 A1C: low-power omnipolar Z-axis Hall switch; typical 1.8 mT operate and 1.2 mT release thresholds; stateful hysteresis; active-low push-pull output; 10 Hz/1.3 µA operating point; and the SOT-23 Hall-element depth.
 - TI TMAG5133 D5D: dual-unipolar in-plane Hall switch; independent active-low +Bx and −Bx outputs; typical 3.0 mT operate and 2.2 mT release thresholds; 20 Hz/1.8 µA operation; X1LGA-4 envelope; and the published Hall-element position.
@@ -184,13 +187,16 @@ These are deterministic transfer-function models, not semiconductor, magnetic tu
 
 ## Reference benchmarks
 
-The left sidebar has a dedicated benchmark dropdown backed by `app/reference-benchmarks.ts`. Keep the three provenance labels semantically distinct:
+The left sidebar has a dedicated benchmark dropdown backed by `app/reference-benchmarks.ts`. Keep the provenance labels semantically distinct:
 
-- `Direct` means published geometry and a numeric field target are applied without fitting. The TMAG5253 slide-by case predicts +/-66.197 mT against TI's +/-80 mT peak. The head-on case predicts 13.182 mT and 57.950 mT at TI's published 10 mm/5 mm surface-gap endpoints of 13 mT/80 mT.
-- `Geometry` means the mechanical setup is fully recreated but no numeric error is claimed because the manufacturer provides the measured field only as a plot. The TMAG5170 quad case uses four sensing centers at 25 mm pitch, a 25 mm x 3 mm N45 disc, 15.2 mm Hall-center air gap, and 100 mm travel.
+- `Direct` is reserved for published geometry paired with an exact numeric target and no fitted parameters. No current catalog case uses this label.
+- `Curve` means the geometry is published and the comparison target is an explicitly approximate visual reading from a manufacturer plot. The TMAG5253 slide-by case predicts 66.197 mT magnitude against about 72 mT in Figure 9-6. The head-on case predicts 13.182, 25.367, and 57.950 mT against about 13, 24, and 56 mT in Figure 9-9. Preserve the notes about the datasheet tables' +/-80 mT design/range statements; do not present those as exact plotted points.
+- `Geometry` means the mechanical setup is fully recreated but no table-grade numeric error is claimed. The TMAG5170 quad case uses four sensing centers at 25 mm pitch, a 25 mm x 3 mm N45 disc, 15.2 mm Hall-center air gap, 100 mm travel, and the published independent X +/-25 mT and Z +/-50 mT ranges. Figure 4-6 provides only a measured plot; the ideal FluxLab peaks are roughly 19–20% above visual readings from that plot.
 - `Fitted` means at least one unpublished parameter was chosen to reproduce the target. The DRV5055 case assumes average N35 at 25 C and fits a 2.116 mm package-top gap to TI's +/-75 mT endpoint. It must never be described as independent validation.
 
 Each definition supplies magnets, sensors, selected probe, plane, moving axis, sweep samples, source link, comparison labels, and an assumption note. Add new cases there rather than branching the UI. Importable copies live in `examples/`, and a top-level `reference.id` restores the matching comparison card. Backend regressions in `backend/test_main.py` lock the expected fields and the quad pitch/air-gap construction.
+
+The first benchmark loaded during a browser session snapshots the current workspace through `app/benchmark-session.ts`. Switching directly to another benchmark preserves that original snapshot. **Remove benchmark and restore workspace** restores scene objects, selection, visualization settings, transform controls, sensor switch states, and motion targets/step count, then triggers a fresh physics solve. Opening a project deliberately clears the temporary snapshot because the imported file becomes the new authoritative workspace. Benchmark snapshots are session memory only and are not written into project JSON.
 
 ## API contract
 
@@ -205,14 +211,16 @@ If the request or response schema changes, update the Pydantic models in `backen
 
 ## Project JSON format
 
-The current saved format is version 6 and contains:
+The current saved format is version 7 and contains:
 
+- `name`: the user-facing project name shown in the header and used for the downloaded JSON filename
 - `magnets`: array of magnet records
+- `softBodies`: array of rectangular soft-magnetic bodies and resolved material snapshots
 - `sensors`: array of independently configured probes
-- `view`: field-plane choice and offset
-- `motion`: shared frame count plus a target position and rotation keyed by magnet ID
+- `view`: field-plane choice, offset, and the viewport's millimetre translation-snap increment
+- `motion`: shared frame count plus a target position and rotation keyed by permanent-magnet, soft-body, or sensor ID
 
-Each magnet stores `materialId`, `gradeId`, `remanenceBand`, `temperatureC`, and the calculated `remanence`. Each sensor stores its selected datasheet model and, where applicable, its device range option. Version-6 files also store motion targets separately from the magnet's current transform so frame 1 and the configured final frame remain distinct. The importer intentionally accepts older single-`sensor` files, version-2/3/4/5 arrays, and former generic Hall/TMR IDs. Older projects receive motion targets equal to their imported magnet transforms. It validates range values against the selected part and restores a model-appropriate default when an older setting is incompatible. Magnets without material metadata are imported as `custom`, preserving their exact old remanence instead of silently assigning a grade. Preserve these migrations when evolving the file format, or add an explicit migration function.
+The Save button always opens a naming dialog prefilled with the active project name. New workspaces begin as `Untitled`; opening an older unnamed file derives a readable name from its filename. Each magnet stores `materialId`, `gradeId`, `remanenceBand`, `temperatureC`, and the calculated `remanence`. Each sensor stores its selected datasheet model and, where applicable, its device range option; TMAG5170 sensors may also store `hallRanges` as independent X/Y/Z full-scale values. Motion targets remain separate from each object's current transform so frame 1 and the configured final frame remain distinct. The importer intentionally accepts versions 1-6, including older single-`sensor` files and former generic Hall/TMR IDs; files without a translation-snap setting receive the 0.5 mm default. Older TMAG5170 files receive three copies of their former common `hallRange`. Older projects receive motion targets equal to their imported object transforms. It validates range values against the selected part and restores a model-appropriate default when an older setting is incompatible. Magnets without material metadata are imported as `custom`, preserving their exact old remanence instead of silently assigning a grade. Preserve these migrations when evolving the file format, or add an explicit migration function.
 
 Reference examples may add a top-level `reference.id`. The optional metadata restores the matching benchmark comparison panel when a reference project is saved and reopened; ordinary projects omit it.
 

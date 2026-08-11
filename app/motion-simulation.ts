@@ -1,4 +1,4 @@
-import type { Magnet, Vec3 } from "./reference-benchmarks.ts";
+import type { Magnet, Sensor, Vec3 } from "./reference-benchmarks.ts";
 import type { SoftMagneticBody } from "./soft-magnetic-materials.ts";
 
 export const DEFAULT_MOTION_STEPS = 20;
@@ -13,7 +13,7 @@ export type MagnetTransform = {
 export type MagnetTransforms = Record<string, MagnetTransform>;
 export type SceneTransforms = MagnetTransforms;
 
-type Transformable = Pick<Magnet | SoftMagneticBody, "id" | "position" | "rotation">;
+type Transformable = Pick<Magnet | SoftMagneticBody | Sensor, "id" | "position" | "rotation">;
 
 const cloneVec3 = (value: Vec3): Vec3 => [...value] as Vec3;
 

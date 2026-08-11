@@ -13,6 +13,7 @@ export type SensorModelId =
   | "tas8240-baaa";
 
 export type Tmag5170Range = 25 | 50 | 100;
+export type Tmag5170Ranges = [Tmag5170Range, Tmag5170Range, Tmag5170Range];
 export type Tmag5253Range = 20 | 40 | 80 | 160;
 export type Drv5055Range = 21 | 42 | 85 | 169;
 export type Drv5055SupplyV = 3.3 | 5;
@@ -43,7 +44,7 @@ export const SENSOR_MODELS: Record<SensorModelId, SensorDefinition> = {
     manufacturer: "Texas Instruments",
     partNumber: "TMAG5170A1",
     technology: "3-axis Hall effect",
-    detail: "Signed 12-bit field results · selectable ±25/±50/±100 mT",
+    detail: "Signed 12-bit field results · independent X/Y/Z ±25/±50/±100 mT ranges",
     outputKind: "digital-vector",
     source: "https://www.ti.com/lit/ds/symlink/tmag5170.pdf",
     packageName: "DGK VSSOP-8",
@@ -236,12 +237,20 @@ export function normalizeHallRange(model: SensorModelId, value: unknown): HallRa
   return defaultHallRange(model);
 }
 
+export function normalizeTmag5170Ranges(value: unknown, fallback: unknown = 50): Tmag5170Ranges {
+  const common = normalizeHallRange("tmag5170-a1", fallback) as Tmag5170Range;
+  if (!Array.isArray(value) || value.length !== 3) return [common, common, common];
+  return value.map((range) => normalizeHallRange("tmag5170-a1", range) as Tmag5170Range) as Tmag5170Ranges;
+}
+
 export function normalizeDrv5055Supply(value: unknown): Drv5055SupplyV {
   return Number(value) === 3.3 ? 3.3 : 5;
 }
 
 export type HallAxisResult = {
   fieldMt: number;
+  rangeMt: Tmag5170Range;
+  lsbUt: number;
   code12: number;
   register: number;
   hex: string;
@@ -250,14 +259,15 @@ export type HallAxisResult = {
 
 export type HallResult = {
   axes: HallAxisResult[];
-  rangeMt: Tmag5170Range;
-  lsbUt: number;
+  rangesMt: Tmag5170Ranges;
   xyAngleDeg: number;
   angleCodeQuarterDeg: number;
 };
 
-export function calculateTmag5170(field: Vec3, rangeMt: Tmag5170Range): HallResult {
-  const axes = field.map((value): HallAxisResult => {
+export function calculateTmag5170(field: Vec3, ranges: Tmag5170Range | Tmag5170Ranges): HallResult {
+  const rangesMt: Tmag5170Ranges = Array.isArray(ranges) ? [...ranges] : [ranges, ranges, ranges];
+  const axes = field.map((value, index): HallAxisResult => {
+    const rangeMt = rangesMt[index];
     const saturated = value < -rangeMt || value >= rangeMt;
     const clamped = Math.max(-rangeMt, Math.min(rangeMt * (2047 / 2048), value));
     const code12 = Math.max(-2048, Math.min(2047, Math.round(clamped / rangeMt * 2048)));
@@ -265,6 +275,8 @@ export function calculateTmag5170(field: Vec3, rangeMt: Tmag5170Range): HallResu
     const unsigned = register < 0 ? register + 65536 : register;
     return {
       fieldMt: value,
+      rangeMt,
+      lsbUt: rangeMt * 1000 / 2048,
       code12,
       register,
       hex: `0x${unsigned.toString(16).toUpperCase().padStart(4, "0")}`,
@@ -274,8 +286,7 @@ export function calculateTmag5170(field: Vec3, rangeMt: Tmag5170Range): HallResu
   const xyAngleDeg = (Math.atan2(field[1], field[0]) * 180 / Math.PI + 360) % 360;
   return {
     axes,
-    rangeMt,
-    lsbUt: rangeMt * 1000 / 2048,
+    rangesMt,
     xyAngleDeg,
     angleCodeQuarterDeg: Math.round(xyAngleDeg * 4) % 1440,
   };

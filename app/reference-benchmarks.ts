@@ -1,10 +1,12 @@
-import { Drv5055SupplyV, HallRange, SensorModelId } from "./sensor-models";
+import type { Drv5055SupplyV, HallRange, SensorModelId, Tmag5170Ranges } from "./sensor-models.ts";
 import {
-  MagnetMaterialId,
   materialRemanence,
+} from "./magnet-materials.ts";
+import type {
+  MagnetMaterialId,
   MaterialSettings,
   RemanenceBand,
-} from "./magnet-materials";
+} from "./magnet-materials.ts";
 
 export type Vec3 = [number, number, number];
 export type Shape = "cylinder" | "cuboid";
@@ -32,6 +34,7 @@ export type Sensor = {
   rotation: Vec3;
   model: SensorModelId;
   hallRange: HallRange;
+  hallRanges?: Tmag5170Ranges;
   supplyVoltage?: Drv5055SupplyV;
 };
 
@@ -46,7 +49,7 @@ export type ReferenceBenchmark = {
   id: string;
   optionLabel: string;
   title: string;
-  badge: "Direct" | "Geometry" | "Fitted";
+  badge: "Direct" | "Curve" | "Geometry" | "Fitted";
   source: string;
   sourceLabel: string;
   description: string;
@@ -56,6 +59,7 @@ export type ReferenceBenchmark = {
   fieldLabel: "FluxLab Bz" | "FluxLab Bx / Bz";
   outputLabel: string;
   comparisonLabel: string;
+  comparisonMode?: "signed" | "magnitude";
   magnets: Magnet[];
   sensors: Sensor[];
   selectedSensorId: string;
@@ -92,18 +96,19 @@ const n35At25: MaterialSettings = {
 
 const tiTmag5253SlideBy: ReferenceBenchmark = {
   id: "ti-tmag5253-slide-by",
-  optionLabel: "TI TMAG5253 - slide-by (direct)",
+  optionLabel: "TI TMAG5253 - slide-by (curve)",
   title: "TI TMAG5253 slide-by application",
-  badge: "Direct",
+  badge: "Curve",
   source: "https://www.ti.com/lit/ds/symlink/tmag5253.pdf",
   sourceLabel: "Open TI TMAG5253 datasheet",
   description: "Move the 5 mm N52 cube across the BA3 sensor over TI's published 20 mm travel and 3.0 mm package air gap.",
-  note: "No gap fitting: the model uses TI's N52 grade, 5 mm cube, 3.0 mm package gap, 0.13 mm sensing depth, and 25 C condition. Average catalog remanence is the only material choice.",
-  publishedLabel: "TI peak",
-  publishedValue: "+/-80.0 mT",
+  note: "No gap fitting: the model uses TI's N52 grade, 5 mm cube, 3.0 mm package gap, 0.13 mm sensing depth, and 25 C condition. Figure 9-6 visually peaks near 72 mT; Table 9-2 lists +/-80 mT as the maximum design field. The comparison uses magnitude because TI's plotted Bz sign is opposite FluxLab's local +Z convention.",
+  publishedLabel: "TI Figure 9-6",
+  publishedValue: "about 72 mT peak (table: +/-80 mT)",
   fieldLabel: "FluxLab Bz",
   outputLabel: "BA3 output",
-  comparisonLabel: "Peak difference",
+  comparisonLabel: "Curve-read difference",
+  comparisonMode: "magnitude",
   magnets: [{
     id: "ti-tmag5253-magnet",
     name: "TI 5 mm N52 slide magnet",
@@ -131,9 +136,9 @@ const tiTmag5253SlideBy: ReferenceBenchmark = {
   planeOffset: 0,
   samples: [
     { label: "-10 mm", positionMm: -10 },
-    { label: "-3.1 mm", positionMm: -3.1, targetFieldMt: -80 },
+    { label: "-3.1 mm", positionMm: -3.1, targetFieldMt: 72 },
     { label: "0 mm", positionMm: 0 },
-    { label: "+3.1 mm", positionMm: 3.1, targetFieldMt: 80 },
+    { label: "+3.1 mm", positionMm: 3.1, targetFieldMt: 72 },
     { label: "+10 mm", positionMm: 10 },
   ],
   defaultSample: 1,
@@ -141,18 +146,18 @@ const tiTmag5253SlideBy: ReferenceBenchmark = {
 
 const tiTmag5253HeadOn: ReferenceBenchmark = {
   id: "ti-tmag5253-head-on",
-  optionLabel: "TI TMAG5253 - head-on (direct)",
+  optionLabel: "TI TMAG5253 - head-on (curve)",
   title: "TI TMAG5253 head-on application",
-  badge: "Direct",
+  badge: "Curve",
   source: "https://www.ti.com/lit/ds/symlink/tmag5253.pdf",
   sourceLabel: "Open TI TMAG5253 datasheet",
   description: "Move TI's 5 mm N45 cube from a 10 mm to 5 mm magnet-surface-to-package-surface gap above a TMAG5253 BA3.",
-  note: "Direct geometry from TI Table 9-3. FluxLab also applies the published 0.13 mm sensing depth and average N45 remanence corrected to 25 C; no distance is fitted to either endpoint.",
-  publishedLabel: "TI field",
-  publishedValue: "13 to 80 mT",
+  note: "Geometry comes directly from TI Table 9-3, with the published 0.13 mm sensing depth and average N45 remanence corrected to 25 C; no distance is fitted. The table says 80 mT to 13 mT, but Figure 9-9 plots about 56 mT at 5 mm, 24 mT at 7.5 mm, and 13 mT at 10 mm. These approximate curve readings are the comparison targets.",
+  publishedLabel: "TI Figure 9-9",
+  publishedValue: "about 56 to 13 mT (table: 80 to 13 mT)",
   fieldLabel: "FluxLab Bz",
   outputLabel: "BA3 output",
-  comparisonLabel: "Point difference",
+  comparisonLabel: "Curve-read difference",
   magnets: [{
     id: "ti-tmag5253-head-magnet",
     name: "TI 5 mm N45 head-on magnet",
@@ -180,8 +185,8 @@ const tiTmag5253HeadOn: ReferenceBenchmark = {
   planeOffset: 0,
   samples: [
     { label: "10 mm gap", positionMm: 12.7, targetFieldMt: 13 },
-    { label: "7.5 mm gap", positionMm: 10.2 },
-    { label: "5 mm gap", positionMm: 7.7, targetFieldMt: 80 },
+    { label: "7.5 mm gap", positionMm: 10.2, targetFieldMt: 24 },
+    { label: "5 mm gap", positionMm: 7.7, targetFieldMt: 56 },
   ],
   defaultSample: 0,
 };
@@ -194,7 +199,7 @@ const tiTmag5170Quad: ReferenceBenchmark = {
   source: "https://www.ti.com/document-viewer/lit/html/TIDUF78",
   sourceLabel: "Open TI TIDA-060045 design guide",
   description: "Sweep TI's 25 mm x 3 mm N45 disc beneath four TMAG5170A1 sensors across the published 100 mm measurement range.",
-  note: "The guide specifies the magnet, 25 mm sensor pitch, four sensors, and a tested 15.2 mm Hall-center air gap. FluxLab recreates that geometry; this card does not claim a numeric error because TI publishes the measured field as a plot rather than a data table.",
+  note: "The guide specifies the magnet, 25 mm sensor pitch, four sensors, a tested 15.2 mm Hall-center air gap, and independent +/-25 mT X and +/-50 mT Z ranges. FluxLab recreates that geometry. Figure 4-6 visually peaks near 14 mT on X and 29 mT on Z, while the ideal model reaches 16.658 mT and 34.846 mT; these are approximate trend checks because TI provides no numeric dataset and reports fixture tilt.",
   publishedLabel: "TI setup",
   publishedValue: "25 mm pitch / 15.2 mm gap",
   fieldLabel: "FluxLab Bx / Bz",
@@ -219,7 +224,8 @@ const tiTmag5170Quad: ReferenceBenchmark = {
     position: [sampleX + 0.27, 0.04, 0],
     rotation: [0, 0, 0],
     model: "tmag5170-a1",
-    hallRange: 50,
+    hallRange: 25,
+    hallRanges: [25, 50, 50],
   })),
   selectedSensorId: "ti-tmag5170-sensor-1",
   movingMagnetId: "ti-tmag5170-encoder-magnet",
@@ -310,6 +316,7 @@ export function instantiateReferenceBenchmark(benchmark: ReferenceBenchmark) {
       ...sensor,
       position: [...sensor.position] as Vec3,
       rotation: [...sensor.rotation] as Vec3,
+      hallRanges: sensor.hallRanges ? [...sensor.hallRanges] as Tmag5170Ranges : undefined,
     })),
   };
 }

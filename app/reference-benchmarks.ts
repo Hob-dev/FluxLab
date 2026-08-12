@@ -1,4 +1,4 @@
-import type { Drv5055SupplyV, HallRange, SensorModelId, Tmag5170Ranges } from "./sensor-models.ts";
+import type { Drv5055SupplyV, HallRange, SensorModelId, SensorPackageVariantId, Tmag5170Ranges } from "./sensor-models.ts";
 import {
   materialRemanence,
 } from "./magnet-materials.ts";
@@ -36,6 +36,7 @@ export type Sensor = {
   hallRange: HallRange;
   hallRanges?: Tmag5170Ranges;
   supplyVoltage?: Drv5055SupplyV;
+  packageVariant?: SensorPackageVariantId;
 };
 
 export type BenchmarkSample = {

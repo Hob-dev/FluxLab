@@ -12,14 +12,39 @@ export type SensorModelId =
   | "tad2141"
   | "tas8240-baaa";
 
+export type SensorSensitiveAxis = "x" | "y" | "z";
+
 export type Tmag5170Range = 25 | 50 | 100;
 export type Tmag5170Ranges = [Tmag5170Range, Tmag5170Range, Tmag5170Range];
 export type Tmag5253Range = 20 | 40 | 80 | 160;
 export type Drv5055Range = 21 | 42 | 85 | 169;
 export type Drv5055SupplyV = 3.3 | 5;
+export type SensorPackageVariantId = "dbz-sot23" | "lpg-to92";
 export type HallRange = Tmag5170Range | Tmag5253Range | Drv5055Range;
 
-export type SensorDefinition = {
+export type SensorMechanicalDefinition = {
+  packageName: string;
+  packageStyle: "leaded" | "no-lead";
+  bodyMm: Vec3;
+  leadSpanMm: number;
+  leadAxis: "x" | "y";
+  pinRows: [number, number];
+  leadLayout?: "dual-row" | "single-row";
+  leadPitchMm?: number;
+  leadLengthRangeMm?: [number, number];
+  renderedLeadLengthMm?: number;
+  sensingOffsetMm: Vec3;
+  sensingOffsetsMm?: Vec3[];
+  mechanicalNote: string;
+};
+
+export type SensorPackageVariant = SensorMechanicalDefinition & {
+  id: SensorPackageVariantId;
+  label: string;
+  partNumber: string;
+};
+
+export type SensorDefinition = SensorMechanicalDefinition & {
   name: string;
   manufacturer: string;
   partNumber: string;
@@ -27,15 +52,8 @@ export type SensorDefinition = {
   detail: string;
   outputKind: "digital-vector" | "analog-linear" | "digital-switch" | "analog-tmr" | "digital-angle" | "analog-angle";
   source: string;
-  packageName: string;
-  packageStyle: "leaded" | "no-lead";
-  bodyMm: Vec3;
-  leadSpanMm: number;
-  leadAxis: "x" | "y";
-  pinRows: [number, number];
-  sensingOffsetMm: Vec3;
-  sensingOffsetsMm?: Vec3[];
-  mechanicalNote: string;
+  defaultPackageVariant?: SensorPackageVariantId;
+  packageVariants?: readonly SensorPackageVariant[];
 };
 
 export const SENSOR_MODELS: Record<SensorModelId, SensorDefinition> = {
@@ -148,6 +166,44 @@ export const SENSOR_MODELS: Record<SensorModelId, SensorDefinition> = {
     // Figure 6-5: centered in plan and 0.650 mm below the package top.
     sensingOffsetMm: [0, 0, -0.09],
     mechanicalNote: "The SOT-23 Hall element is centered in plan and 0.650 ±0.080 mm below the top. FluxLab uses z = −0.090 mm relative to the 1.12 mm maximum body envelope.",
+    defaultPackageVariant: "dbz-sot23",
+    packageVariants: [{
+      id: "dbz-sot23",
+      label: "SOT-23 (DBZ)",
+      partNumber: "DRV5055A3QDBZR",
+      packageName: "DBZ SOT-23-3",
+      packageStyle: "leaded",
+      bodyMm: [2.92, 1.3, 1.12],
+      leadSpanMm: 2.37,
+      leadAxis: "y",
+      pinRows: [2, 1],
+      sensingOffsetMm: [0, 0, -0.09],
+      mechanicalNote: "The SOT-23 Hall element is centered in plan and 0.650 ±0.080 mm below the top. FluxLab uses z = −0.090 mm relative to the 1.12 mm maximum body envelope.",
+    }, {
+      id: "lpg-to92",
+      label: "TO-92 (LPG)",
+      partNumber: "DRV5055A3QLPG",
+      packageName: "LPG TO-92-3",
+      packageStyle: "leaded",
+      // LPG0003A body: 3.9–4.1 mm wide, 3.05–3.25 mm high, and
+      // 1.42–1.62 mm deep. The displayed envelope uses nominal X/Y and max Z.
+      bodyMm: [4, 3.15, 1.62],
+      leadSpanMm: 2.54,
+      leadAxis: "y",
+      pinRows: [3, 0],
+      leadLayout: "single-row",
+      leadPitchMm: 1.27,
+      leadLengthRangeMm: [15.1, 15.5],
+      // Through-hole leads are normally trimmed after installation. Keep the
+      // published length in metadata while avoiding a 15 mm selection handle.
+      renderedLeadLengthMm: 4,
+      // Figure 6-5: x is centered; y is 1.61 mm above the lead-side edge and
+      // 1.54 mm below the top. The Hall plane is 1.030 mm from the rear datum.
+      // Relative to the 4.00 x 3.15 x 1.62 mm displayed body this is:
+      // x = 0, y = 1.61 - 3.15/2, z = 1.03 - 1.62/2.
+      sensingOffsetMm: [0, 0.035, 0.22],
+      mechanicalNote: "TI Figure 6-5 places the TO-92 Hall center at local (0, +0.035, +0.220) mm in FluxLab's package frame. The LPG0003A body is 3.9–4.1 × 3.05–3.25 × 1.42–1.62 mm, with 1.27 ±0.05 mm lead pitch and 15.1–15.5 mm supplied lead length. The 3D view shows the leads trimmed to 4 mm because installed length is assembly-specific.",
+    }],
   },
   tmr2584s: {
     name: "MDT TMR2584S",
@@ -222,6 +278,48 @@ export const SENSOR_MODELS: Record<SensorModelId, SensorDefinition> = {
     mechanicalNote: "TDK Figure 7 places two sensing centers 0.85 mm apart and the sensor surface 0.23 ±0.05 mm below the top. FluxLab samples both ±0.425 mm X sites at z = +0.27 mm and averages them for the package readout.",
   },
 };
+
+const SENSOR_SENSITIVE_AXES: Record<SensorModelId, readonly SensorSensitiveAxis[]> = {
+  "tmag5170-a1": ["x", "y", "z"],
+  tmag5253: ["z"],
+  "tmag5231-a1c": ["z"],
+  "tmag5133-d5d": ["x"],
+  "tmag5134-b5d": ["x"],
+  "drv5055-a3": ["z"],
+  tmr2584s: ["z"],
+  ct130: ["z"],
+  tad2141: ["x", "y"],
+  "tas8240-baaa": ["x", "y"],
+};
+
+export function getSensorSensitiveAxes(model: SensorModelId): readonly SensorSensitiveAxis[] {
+  return SENSOR_SENSITIVE_AXES[model];
+}
+
+export function normalizeSensorPackageVariant(
+  model: SensorModelId,
+  value: unknown,
+): SensorPackageVariantId | undefined {
+  if (typeof value !== "string") return undefined;
+  return SENSOR_MODELS[model].packageVariants?.some((variant) => variant.id === value)
+    ? value as SensorPackageVariantId
+    : undefined;
+}
+
+export function defaultSensorPackageVariant(model: SensorModelId): SensorPackageVariantId | undefined {
+  return SENSOR_MODELS[model].defaultPackageVariant;
+}
+
+export function resolveSensorDefinition(
+  model: SensorModelId,
+  packageVariant: unknown,
+): SensorDefinition {
+  const definition = SENSOR_MODELS[model];
+  const resolvedId = normalizeSensorPackageVariant(model, packageVariant)
+    ?? definition.defaultPackageVariant;
+  const resolvedPackage = definition.packageVariants?.find((variant) => variant.id === resolvedId);
+  return resolvedPackage ? { ...definition, ...resolvedPackage } : definition;
+}
 
 export function defaultHallRange(model: SensorModelId): HallRange {
   if (model === "tmag5253") return 80;

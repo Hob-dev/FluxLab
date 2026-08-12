@@ -12,15 +12,15 @@ FluxLab is a local, interactive magnetic-system simulator for permanent magnets,
 - Manufacturer grade selection for sintered NdFeB, SmCo, bonded NdFeB, AlNiCo, ceramic, and rubber/flexible magnets
 - Low/average/high grade remanence plus reversible temperature correction from a 20 °C baseline
 - Direct move and rotate handles in the XYZ scene with a configurable millimetre movement increment
-- Viewport Start/End pose switching for editing every magnet, soft plate, and sensor endpoint in place
+- Viewport Start/End pose switching plus project-persisted Move and Rotate snapping for editing every magnet, soft plate, and sensor endpoint in place
 - Precomputed magnet, soft-plate, and sensor motion runs with independent end transforms, shared frame count, progress/cancellation, refinement, pause/resume/replay, and manual scrubbing
-- Combined permanent-plus-induced 3D field lines and XY/XZ/YZ vector planes
+- Combined permanent-plus-induced 3D field lines, XY/XZ/YZ vector planes, and optional sensor-local sensitive-axis guides
 - Multiple independently movable and rotatable sensor probes with the same snapped viewport gizmos and local X/Y/Z readouts
 - TI TMAG5170 A1 signed 12-bit Hall model with independently selectable X/Y/Z ±25/±50/±100 mT ranges
 - TI TMAG5253 BA low-power Z-axis linear Hall model with four ratiometric range options
 - TI TMAG5231 A1C low-power SOT-23 omnipolar Hall switch with stateful hysteresis
 - TI TMAG5133 D5D and TMAG5134 B5D in-plane X-axis Hall switches with independent +Bx/−Bx outputs and stateful hysteresis
-- TI DRV5055 A3 SOT-23 Z-axis linear Hall model with selectable sensitivity/range and 3.3 V or 5 V ratiometric supply
+- TI DRV5055 A3 Z-axis linear Hall model with selectable DBZ SOT-23 or LPG TO-92 package, sensitivity/range, and 3.3 V or 5 V ratiometric supply
 - MDT TMR2584S Z-axis differential TMR bridge with separate ±20 mT linear, ±30 mT saturation, and ±400 mT absolute-maximum regions
 - Allegro CT130 wide-range Z-axis differential TMR bridge with a ±150 mT operating range and WLFOP active-area depth
 - TDK TAD2141-BIDB 12-bit TMR angle model with normal, extended, and invalid field regions
@@ -29,7 +29,15 @@ FluxLab is a local, interactive magnetic-system simulator for permanent magnets,
 - Live digital Hall, analog Hall, Hall-switch hysteresis, linear TMR bridge, and TMR sine/cosine diagnostic graphs
 - A four-case reference benchmark library with curve-read, geometry-only, and fitted comparisons
 - CSV fixture-measurement import with replicate statistics and simulated-versus-measured comparisons
-- Named version 7 project JSON save/open, active project names in the header, and migration from versions 1-6
+- Named version 7 project JSON save/open, active project names and last-saved times in the header, and migration from versions 1-6
+- Unified Open project dialog for browsing the connected repository or choosing a portable JSON file from the computer
+- Confirmed New project action in the header for returning to a fresh Untitled default workspace
+- Header settings gear with General, Viewport, Keybinds, and Version history sections that preserve the active object inspector while open; Viewport contains movement and field-visualization controls
+- Device-persistent Light and Dark interface themes under Settings → General
+- Configurable Copy, Paste, Add object, Delete object, and Quick save shortcuts under Settings → Keybinds, with Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+D, and Ctrl+S defaults
+- Optional GitHub project library with one repository for every project, deduplicated version checkpoints, push/sync status, non-destructive restore, and explicit JSON export
+
+The DRV5055 package selector changes more than its appearance: FluxLab uses the chosen package's body dimensions and datasheet Hall-center offset when it samples the magnetic field. The LPG TO-92 model uses a 4.00 × 3.15 × 1.62 mm displayed body, 1.27 mm lead pitch, and a local sensing offset of `(0, +0.035, +0.220) mm` derived from TI Figure 6-5. TI specifies 15.1–15.5 mm supplied leads; the 3D scene renders them trimmed to 4 mm because installed lead length depends on the PCB assembly. Existing projects without package metadata continue to use DBZ SOT-23.
 
 ## Start the simulator
 
@@ -40,6 +48,20 @@ Open PowerShell in this folder and run:
 ```
 
 Then open `http://localhost:3000`. The script starts both the Magpylib physics service and the web interface.
+
+## GitHub project history
+
+Open **Settings → General** and choose **Connect to GitHub**. Enter a repository as `owner/repository`; FluxLab can create it as a private repository when it does not already exist. This local integration uses Git and the account already authenticated through [GitHub CLI](https://cli.github.com/). If needed, run `gh auth login` once on the desktop before connecting. GitHub credentials and tokens are never sent to the web interface.
+
+FluxLab clones the connected repository below `%USERPROFILE%\.fluxlab\repositories` and stores every project in a stable `projects/<projectId>/` folder. The JSON file uses the project name, such as `projects/<projectId>/NewCluster.json`; renaming a project renames that file without losing the folder's version history. Older `project.fluxlab.json` snapshots remain readable and migrate to the friendly filename on the next save. The header **Open** button presents one chooser: connected users can open any repository project, and everyone can choose a portable JSON file from their computer. When GitHub is disconnected, the repository area links directly to the existing connection form in Settings → General. Both opening paths warn before replacing the workspace. While connected, **Save project** creates a deduplicated Git commit and attempts to push it instead of downloading another numbered JSON file. **Settings → Version history** lists every project in the repository and the active project's commits; the version timeline becomes its own keyboard-focusable scrolling region when many checkpoints are present, so the project picker and surrounding history controls remain in place. Opening another project or restoring a version asks before replacing unsaved workspace state. The newest checkpoint is labeled **Latest**, the workspace source is labeled **Loaded**, and after loading an older checkpoint the newest row exposes **Restore latest**. Restore never deletes newer commits. Save an older restored workspace to create a new checkpoint. **Sync** pulls remote history, **Push now** retries local commits that were not pushed, and **Export JSON** remains available as a portable backup. Disconnecting removes only FluxLab's connection record and leaves both the clone and GitHub repository intact.
+
+If FluxLab is not connected, Save retains its original download behavior. Calculated field data and precomputed motion-frame caches are not written to the project repository.
+
+The **Themes** section under **Settings → General** provides the default **Light** appearance and a **Dark** appearance for low-light work. The choice is remembered by that browser and applies to the complete interface and 3D viewport, but it is intentionally excluded from project JSON so collaborators can use their own display preference.
+
+The **Keybinds** section starts with **Ctrl+C** for Copy object, **Ctrl+V** for Paste object, **Ctrl+A** for Add object, **Ctrl+D** for Delete object, and **Ctrl+S** for Quick save. Add object opens a focused picker for cylinder magnets, cuboid magnets, soft-magnetic plates, and sensor probes; choosing one closes the picker, adds the object, and selects it for editing. This picker replaces the four permanent add buttons that previously occupied the bottom of Scene objects. Copy captures the selected object together with its configured motion-end transform. Paste gives the copy a new scene ID and name, offsets both its start and end positions by 2 mm along X so it is visible, selects it, and cascades later pastes by another 2 mm. Delete removes the selected magnet, soft plate, or sensor through the same immediate-delete path as the inspector button. Quick save writes another GitHub version when the project library is connected or downloads an updated JSON when it is not. An unsaved project opens the normal naming dialog instead. Object shortcuts do not run while focus is in an input, text area, or select menu, so Ctrl+A retains normal Select All behavior while editing a value; Quick save remains available from a focused field. Paste is temporarily unavailable while prepared motion frames are active; choose a Start or End motion pose to clear that cache first. Custom keybinds are stored only in the current browser under `fluxlab-keybinds` and are not added to project JSON.
+
+Use **New project** in the header to replace the current workspace with FluxLab's default two-magnet and one-sensor scene. FluxLab always asks for confirmation because unsaved workspace changes are discarded. The new workspace is named `Untitled` and receives a new project identity; existing downloaded JSON files, GitHub versions, the GitHub connection, and the selected interface theme are not changed.
 
 ## Real-world reference benchmarks
 
@@ -54,7 +76,7 @@ Each case has live sweep controls, published-versus-simulated metrics where nume
 
 ## Soft magnetic plates
 
-Use **Add soft plate** to place a gray cuboid in the scene. Its inspector separates sourced manufacturer presets from custom linear materials and exposes the plate dimensions and both current and motion-end transforms. The viewport's **Motion pose** switch shows the complete Start or End arrangement, and viewport gizmo edits are written to the active endpoint. FluxLab meshes all visible plates and solves their mutual induced magnetization in the field of every visible permanent magnet. Moving a sensor or changing a visualization reuses the solved material state; changing magnetic geometry, material, motion targets, or quality invalidates it.
+Use **Add soft plate** to place a gray cuboid in the scene. Its inspector separates sourced manufacturer presets from custom linear materials and exposes the plate dimensions and both current and motion-end transforms. The viewport's **Motion pose** switch shows the complete Start or End arrangement, and viewport gizmo edits are written to the active endpoint. **Settings → Viewport** contains a saved Move step for millimetre translation snapping and a saved Rotate step for angular snapping around every gizmo axis. Rotate step defaults to 5°, accepts 0.1–180°, and applies consistently to permanent magnets, soft plates, and sensor probes. The same tab contains Field lines, Vector plane, Sensor sensitive axes, optional material-mesh debug, plane orientation, and plane-offset controls; these visualization controls no longer occupy the left scene sidebar. Sensitive-axis guides use two-ended arrows anchored at each physical sensing site and rotate with the package: local X is red, Y is green, and Z is blue. FluxLab meshes all visible plates and solves their mutual induced magnetization in the field of every visible permanent magnet. Moving a sensor or changing a visualization reuses the solved material state; changing magnetic geometry, material, motion targets, or quality invalidates it.
 
 Interactive solves target about 96 cells with a 128-cell cap. **Refine current frame** and **Refine all frames** target about 384 cells with a 512-cell cap. Each plate reports mean and peak induced polarization, cell count, and percentage of its saturation reference. Results are marked `near_limit` at 75% and `outside_linear_model` at 100%; values are never clamped to imitate saturation.
 
@@ -71,7 +93,10 @@ The Hall and TMR outputs are deterministic system-level transfer models based on
 ## Main files
 
 - `app/motion-simulation.ts` — scene-object transform capture and frame interpolation
+- `app/keyboard-shortcuts.ts` — configurable shortcut normalization, matching, formatting, and safe persistence defaults
+- `app/scene-clipboard.ts` — immutable scene-object copy naming and start/end transform offset behavior
 - `app/project-file.ts` — named version-7 project serialization, migration, and safe download filenames
+- `app/github-project-library.ts` — typed GitHub project-library API client
 - `app/simulator.tsx` — interactive application, 3D scene, and sensor output panels
 - `app/soft-magnetic-materials.ts` — soft-body types, catalog adapter, custom materials, and project migration
 - `app/bench-validation.ts` — fixture CSV parsing, replicate statistics, and acceptance calculations
@@ -79,6 +104,7 @@ The Hall and TMR outputs are deterministic system-level transfer models based on
 - `app/magnet-materials.ts` — manufacturer grade catalog and temperature/remanence calculations
 - `app/sensor-models.ts` — datasheet provenance, package geometry, and transfer calculations
 - `backend/main.py` — Magpylib API, vector sampling, and field-line tracing
+- `backend/project_library.py` — GitHub CLI connection, stable project storage, checkpoints, synchronization, history, and restore
 - `backend/material_solver.py` — soft-body meshing, Method-of-Moments solve, caching, and validity diagnostics
 - `backend/material_validation.py` — reproducible ANSYS reference/convergence comparison
 - `backend/requirements.txt` — Python dependencies

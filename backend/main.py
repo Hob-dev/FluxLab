@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 from math import cos, pi, sin
-from typing import Literal
+from typing import Any, Literal
 
 import magpylib as magpy
 import numpy as np
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy.spatial.transform import Rotation
 
 from backend.material_solver import material_response_version, material_scene_key, solve_soft_materials
+from backend.project_library import GitHubProjectLibrary, ProjectLibraryError
 
 
 class Magnet(BaseModel):
@@ -77,13 +78,36 @@ class SimulationRequest(BaseModel):
     material_quality: Literal["preview", "refined"] = "preview"
 
 
+class GitHubConnectRequest(BaseModel):
+    repository: str = Field(min_length=3, max_length=180)
+    create_if_missing: bool = False
+
+
+class ProjectCheckpointRequest(BaseModel):
+    project_id: str = Field(min_length=8, max_length=80)
+    project_name: str = Field(min_length=1, max_length=80)
+    project: dict[str, Any]
+    message: str | None = Field(default=None, max_length=120)
+    push: bool = True
+
+
+class ProjectRestoreRequest(BaseModel):
+    project_id: str = Field(min_length=8, max_length=80)
+    commit: str = Field(min_length=7, max_length=40)
+
+
 app = FastAPI(title="FluxLab Magpylib API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://127.0.0.1:3000", "http://localhost:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+project_library = GitHubProjectLibrary()
+
+
+def project_library_error(error: ProjectLibraryError):
+    raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 def build_sources(models: list[Magnet]):
@@ -202,6 +226,89 @@ def health():
         "material_engine": "magpylib-material-response",
         "material_version": material_response_version,
     }
+
+
+@app.get("/api/project-library/status")
+def project_library_status():
+    return project_library.status()
+
+
+@app.post("/api/project-library/connect")
+def connect_project_library(request: GitHubConnectRequest):
+    try:
+        return project_library.connect(request.repository, request.create_if_missing)
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.post("/api/project-library/disconnect")
+def disconnect_project_library():
+    try:
+        return project_library.disconnect()
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.post("/api/project-library/checkpoint")
+def checkpoint_project(request: ProjectCheckpointRequest):
+    try:
+        return project_library.checkpoint(
+            request.project_id,
+            request.project_name,
+            request.project,
+            request.message,
+            request.push,
+        )
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.get("/api/project-library/history/{project_id}")
+def project_history(project_id: str, limit: int = 50):
+    try:
+        return {"versions": project_library.history(project_id, limit)}
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.get("/api/project-library/projects")
+def project_library_projects():
+    try:
+        return {"projects": project_library.projects()}
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.get("/api/project-library/projects/{project_id}")
+def open_library_project(project_id: str):
+    try:
+        return {"project": project_library.read_project(project_id)}
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.post("/api/project-library/restore")
+def restore_project(request: ProjectRestoreRequest):
+    try:
+        return {"project": project_library.restore(request.project_id, request.commit)}
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.post("/api/project-library/push")
+def push_project_library():
+    try:
+        return project_library.push()
+    except ProjectLibraryError as error:
+        project_library_error(error)
+
+
+@app.post("/api/project-library/sync")
+def sync_project_library():
+    try:
+        return project_library.sync()
+    except ProjectLibraryError as error:
+        project_library_error(error)
 
 
 @app.post("/api/simulate")

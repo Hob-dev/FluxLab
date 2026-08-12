@@ -12,15 +12,44 @@ import {
   calculateTmag5253,
   calculateTmag5170,
   calculateTmr2584,
+  defaultSensorPackageVariant,
+  getSensorSensitiveAxes,
   normalizeDrv5055Supply,
   normalizeHallRange,
+  normalizeSensorPackageVariant,
   normalizeTmag5170Ranges,
   normalizeSensorModel,
+  resolveSensorDefinition,
   SENSOR_MODELS,
 } from "./sensor-models.ts";
 
+test("sensor models expose the local axes used by their transfer functions", () => {
+  assert.deepEqual(getSensorSensitiveAxes("tmag5170-a1"), ["x", "y", "z"]);
+  assert.deepEqual(getSensorSensitiveAxes("drv5055-a3"), ["z"]);
+  assert.deepEqual(getSensorSensitiveAxes("tmag5133-d5d"), ["x"]);
+  assert.deepEqual(getSensorSensitiveAxes("tad2141"), ["x", "y"]);
+  assert.deepEqual(getSensorSensitiveAxes("tas8240-baaa"), ["x", "y"]);
+});
+
 test("TMAG5170 uses the datasheet Hall-center offset in local axes", () => {
   assert.deepEqual(SENSOR_MODELS["tmag5170-a1"].sensingOffsetMm, [-0.27, -0.04, 0.23]);
+});
+
+test("DRV5055 resolves its datasheet SOT-23 and TO-92 package geometry", () => {
+  const sot23 = resolveSensorDefinition("drv5055-a3", undefined);
+  const to92 = resolveSensorDefinition("drv5055-a3", "lpg-to92");
+
+  assert.equal(defaultSensorPackageVariant("drv5055-a3"), "dbz-sot23");
+  assert.equal(sot23.packageName, "DBZ SOT-23-3");
+  assert.deepEqual(sot23.sensingOffsetMm, [0, 0, -0.09]);
+  assert.equal(to92.packageName, "LPG TO-92-3");
+  assert.equal(to92.partNumber, "DRV5055A3QLPG");
+  assert.deepEqual(to92.bodyMm, [4, 3.15, 1.62]);
+  assert.deepEqual(to92.sensingOffsetMm, [0, 0.035, 0.22]);
+  assert.equal(to92.leadPitchMm, 1.27);
+  assert.deepEqual(to92.leadLengthRangeMm, [15.1, 15.5]);
+  assert.equal(normalizeSensorPackageVariant("drv5055-a3", "not-a-package"), undefined);
+  assert.equal(normalizeSensorPackageVariant("tmag5170-a1", "lpg-to92"), undefined);
 });
 
 test("TMAG5170 returns signed fast-mode codes and a two's-complement register", () => {

@@ -51,8 +51,10 @@ const workspace = (): BenchmarkWorkspaceSnapshot => ({
   showLines: false,
   showArrows: true,
   showMeshDebug: true,
+  showSensitiveAxes: true,
   transformMode: "rotate",
   translationSnapMm: 1.25,
+  rotationSnapDeg: 7.5,
   motionEndpoint: "end",
   motionTargets: {
     "magnet-1": { position: [25, 26, 27], rotation: [28, 29, 30] },

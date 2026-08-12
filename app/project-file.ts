@@ -5,6 +5,7 @@ import {
 import {
   normalizeDrv5055Supply,
   normalizeHallRange,
+  normalizeSensorPackageVariant,
   normalizeSensorModel,
   normalizeTmag5170Ranges,
 } from "./sensor-models.ts";
@@ -22,6 +23,7 @@ import type { SoftMagneticBody } from "./soft-magnetic-materials.ts";
 
 export const PROJECT_FILE_VERSION = 7;
 export const DEFAULT_TRANSLATION_SNAP_MM = 0.5;
+export const DEFAULT_ROTATION_SNAP_DEG = 5;
 export const DEFAULT_PROJECT_NAME = "Untitled";
 export const MAX_PROJECT_NAME_LENGTH = 80;
 
@@ -29,7 +31,9 @@ export type ProjectPlane = "xy" | "xz" | "yz";
 
 export type FluxLabProjectFile = {
   version: typeof PROJECT_FILE_VERSION;
+  projectId?: string;
   name: string;
+  savedAt?: string;
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
   sensors: Sensor[];
@@ -37,6 +41,7 @@ export type FluxLabProjectFile = {
     plane: ProjectPlane;
     planeOffset: number;
     translationSnapMm: number;
+    rotationSnapDeg: number;
   };
   motion: {
     steps: number;
@@ -51,7 +56,9 @@ export type FluxLabProjectState = Omit<FluxLabProjectFile, "version"> & {
 
 type ProjectSource = {
   version?: unknown;
+  projectId?: unknown;
   name?: unknown;
+  savedAt?: unknown;
   magnets?: unknown;
   softBodies?: unknown;
   sensors?: unknown;
@@ -75,6 +82,15 @@ const normalizePlane = (value: unknown): ProjectPlane => (
   value === "xz" || value === "yz" ? value : "xy"
 );
 
+export const createProjectId = () => {
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+  return `project-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
+
+export const normalizeProjectId = (value: unknown) => (
+  typeof value === "string" && /^[A-Za-z0-9_-]{8,80}$/.test(value) ? value : null
+);
+
 export const normalizeProjectName = (value: unknown, fallback = DEFAULT_PROJECT_NAME) => {
   const normalizedFallback = typeof fallback === "string" && fallback.trim()
     ? fallback.trim().replace(/\s+/g, " ")
@@ -96,32 +112,50 @@ export const projectDownloadFileName = (projectName: string) => {
   return `${safeName || DEFAULT_PROJECT_NAME}.json`;
 };
 
+export const normalizeProjectSavedAt = (value: unknown) => {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+};
+
 export const normalizeTranslationSnapMm = (value: unknown) => {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return DEFAULT_TRANSLATION_SNAP_MM;
   return Math.min(100, Math.max(0.01, numeric));
 };
 
+export const normalizeRotationSnapDeg = (value: unknown) => {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return DEFAULT_ROTATION_SNAP_DEG;
+  return Math.min(180, Math.max(0.1, numeric));
+};
+
 export function createFluxLabProject({
+  projectId,
   projectName,
+  savedAt,
   magnets,
   softBodies,
   sensors,
   plane,
   planeOffset,
   translationSnapMm,
+  rotationSnapDeg,
   motionSteps,
   motionTargets,
   motionStarts,
   referenceId,
 }: {
+  projectId?: string | null;
   projectName: string;
+  savedAt?: string | null;
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
   sensors: Sensor[];
   plane: ProjectPlane;
   planeOffset: number;
   translationSnapMm: number;
+  rotationSnapDeg: number;
   motionSteps: number;
   motionTargets: SceneTransforms;
   motionStarts?: SceneTransforms | null;
@@ -133,10 +167,14 @@ export function createFluxLabProject({
   const projectSoftBodies = motionStarts
     ? objectsAtMotionFrame(softBodies, motionStarts, motionTargets, 1, motionSteps)
     : softBodies;
+  const normalizedSavedAt = normalizeProjectSavedAt(savedAt);
+  const normalizedProjectId = normalizeProjectId(projectId);
 
   return {
     version: PROJECT_FILE_VERSION,
+    ...(normalizedProjectId ? { projectId: normalizedProjectId } : {}),
     name: normalizeProjectName(projectName),
+    ...(normalizedSavedAt ? { savedAt: normalizedSavedAt } : {}),
     magnets: projectMagnets,
     softBodies: projectSoftBodies,
     sensors,
@@ -144,6 +182,7 @@ export function createFluxLabProject({
       plane,
       planeOffset,
       translationSnapMm: normalizeTranslationSnapMm(translationSnapMm),
+      rotationSnapDeg: normalizeRotationSnapDeg(rotationSnapDeg),
     },
     motion: {
       steps: normalizeMotionSteps(motionSteps),
@@ -187,12 +226,14 @@ export function parseFluxLabProject(value: unknown, fallbackName = DEFAULT_PROJE
   const importedSensors = importedSensorRecords.map((record) => {
     const sensor = isRecord(record) ? record : {};
     const model = normalizeSensorModel(sensor.model);
+    const packageVariant = normalizeSensorPackageVariant(model, sensor.packageVariant);
     return {
       id: typeof sensor.id === "string" ? sensor.id : `sensor-${Date.now()}`,
       name: typeof sensor.name === "string" ? sensor.name : "Sensor probe",
       position: (sensor.position ?? [0, 0, -4]) as Sensor["position"],
       rotation: (sensor.rotation ?? [0, 0, 0]) as Sensor["rotation"],
       model,
+      ...(packageVariant ? { packageVariant } : {}),
       hallRange: normalizeHallRange(model, sensor.hallRange),
       ...(model === "tmag5170-a1" ? {
         hallRanges: normalizeTmag5170Ranges(sensor.hallRanges, sensor.hallRange),
@@ -208,10 +249,14 @@ export function parseFluxLabProject(value: unknown, fallbackName = DEFAULT_PROJE
   const reference = isRecord(project.reference) ? project.reference : {};
   const objects = [...importedMagnets, ...importedSoftBodies, ...importedSensors];
   const sourceVersion = Number(project.version);
+  const savedAt = normalizeProjectSavedAt(project.savedAt);
+  const projectId = normalizeProjectId(project.projectId);
 
   return {
     sourceVersion: Number.isFinite(sourceVersion) ? sourceVersion : null,
+    ...(projectId ? { projectId } : {}),
     name: normalizeProjectName(project.name, fallbackName),
+    ...(savedAt ? { savedAt } : {}),
     magnets: importedMagnets,
     softBodies: importedSoftBodies,
     sensors: importedSensors,
@@ -219,6 +264,7 @@ export function parseFluxLabProject(value: unknown, fallbackName = DEFAULT_PROJE
       plane: normalizePlane(view.plane),
       planeOffset: finiteNumber(view.planeOffset, 0),
       translationSnapMm: normalizeTranslationSnapMm(view.translationSnapMm),
+      rotationSnapDeg: normalizeRotationSnapDeg(view.rotationSnapDeg),
     },
     motion: {
       steps: normalizeMotionSteps(motion.steps),

@@ -16,6 +16,8 @@ import {
   calculateTmag5170,
   calculateTmr2584,
   defaultHallRange,
+  defaultSensorPackageVariant,
+  getSensorSensitiveAxes,
   Drv5055Range,
   Drv5055SupplyV,
   DualHallSwitchState,
@@ -23,11 +25,14 @@ import {
   normalizeHallRange,
   normalizeTmag5170Ranges,
   normalizeDrv5055Supply,
+  resolveSensorDefinition,
   SENSOR_MODELS,
   SensorModelId,
+  SensorPackageVariantId,
   Tmag5170Range,
   Tmag5170Ranges,
   Tmag5253Range,
+  SensorSensitiveAxis,
 } from "./sensor-models";
 import {
   DEFAULT_MATERIAL_SETTINGS,
@@ -83,17 +88,55 @@ import {
 } from "./benchmark-session";
 import type { BenchmarkWorkspaceSnapshot } from "./benchmark-session";
 import {
+  createProjectId,
   createFluxLabProject,
   DEFAULT_PROJECT_NAME,
+  DEFAULT_ROTATION_SNAP_DEG,
   DEFAULT_TRANSLATION_SNAP_MM,
   normalizeProjectName,
+  normalizeRotationSnapDeg,
   normalizeTranslationSnapMm,
+  parseFluxLabProject,
   parseFluxLabProjectJson,
   projectDownloadFileName,
   projectNameFromFileName,
 } from "./project-file";
+import type { FluxLabProjectState } from "./project-file";
+import {
+  checkpointProject,
+  connectProjectLibrary,
+  disconnectProjectLibrary,
+  getLibraryProjects,
+  getProjectHistory,
+  getProjectLibraryStatus,
+  LibraryProject,
+  openLibraryProject,
+  ProjectLibraryStatus,
+  ProjectVersion,
+  pushProjectLibrary,
+  restoreProjectVersion,
+  syncProjectLibrary,
+} from "./github-project-library";
+import {
+  cloneDefaultKeybinds,
+  formatKeybind,
+  isCurrentKeybindStorage,
+  isSafeKeybind,
+  keybindStorageValue,
+  keybindFromKeyboardEvent,
+  keybindMatches,
+  keybindsEqual,
+  normalizeStoredKeybindSettings,
+} from "./keyboard-shortcuts";
+import type { KeybindSettings, ShortcutAction } from "./keyboard-shortcuts";
+import { buildProjectVersionRows } from "./project-version-history";
+import { cloneSceneClipboard, pasteSceneClipboard } from "./scene-clipboard";
+import type { SceneClipboard } from "./scene-clipboard";
 
 type PlaneData = { points: Vec3[]; vectors: Vec3[]; magnitudes: number[] };
+type FluxLabTheme = "light" | "dark";
+type SettingsTab = "general" | "viewport" | "keybinds" | "history";
+type AddObjectKind = "cylinder" | "cuboid" | "soft-body" | "sensor";
 type SensorField = {
   local: Vec3;
   global: Vec3;
@@ -134,6 +177,34 @@ type MotionFrame = {
 };
 
 const API = "http://127.0.0.1:8000";
+const SHORTCUT_LABELS: Record<ShortcutAction, string> = {
+  copy: "Copy",
+  paste: "Paste",
+  addObject: "Add object",
+  deleteObject: "Delete object",
+  quickSave: "Quick save",
+};
+const ADD_OBJECT_OPTIONS: Array<{
+  kind: AddObjectKind;
+  mark: string;
+  title: string;
+  description: string;
+}> = [
+  { kind: "cylinder", mark: "●", title: "Cylinder magnet", description: "Add a circular permanent magnet polarized along local Z." },
+  { kind: "cuboid", mark: "◆", title: "Cuboid magnet", description: "Add a rectangular permanent magnet polarized along local Z." },
+  { kind: "soft-body", mark: "▰", title: "Soft magnetic plate", description: "Add a rectangular induced-magnetization material body." },
+  { kind: "sensor", mark: "⊹", title: "Sensor probe", description: "Add an independently positioned Hall or TMR sensor." },
+];
+const DISCONNECTED_PROJECT_LIBRARY: ProjectLibraryStatus = {
+  connected: false,
+  authenticated: false,
+  github_login: null,
+  repository: null,
+  repository_url: null,
+  branch: null,
+  ahead: 0,
+  behind: 0,
+};
 const defaultRemanence = materialRemanence(DEFAULT_MATERIAL_SETTINGS);
 
 const simulationFailureMessage = (context: string, cause: unknown) => {
@@ -172,11 +243,14 @@ async function requestSimulation({
     body: JSON.stringify({
       magnets,
       soft_bodies: softBodies,
-      sensors: sensors.map((sensor) => ({
-        ...sensor,
-        sensing_offset: useMechanicalSensorOffsets ? SENSOR_MODELS[sensor.model].sensingOffsetMm : [0, 0, 0],
-        sensing_offsets: useMechanicalSensorOffsets ? SENSOR_MODELS[sensor.model].sensingOffsetsMm : undefined,
-      })),
+      sensors: sensors.map((sensor) => {
+        const definition = resolveSensorDefinition(sensor.model, sensor.packageVariant);
+        return {
+          ...sensor,
+          sensing_offset: useMechanicalSensorOffsets ? definition.sensingOffsetMm : [0, 0, 0],
+          sensing_offsets: useMechanicalSensorOffsets ? definition.sensingOffsetsMm : undefined,
+        };
+      }),
       plane,
       plane_offset: planeOffset,
       span: 28,
@@ -229,7 +303,7 @@ const rangeLabel = (range: [number, number], unit: string) => range[0] === range
   ? `${round(range[0], 1)} ${unit}`
   : `${round(range[0], 1)}–${round(range[1], 1)} ${unit}`;
 
-function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm }: {
+function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm, rotationSnapDeg }: {
   magnet: Magnet;
   selected: boolean;
   transformEnabled: boolean;
@@ -237,6 +311,7 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
   onTransform: (position: Vec3, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
   translationSnapMm: number;
+  rotationSnapDeg: number;
 }) {
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
@@ -286,6 +361,7 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
         mode={transformMode}
         size={1.05}
         translationSnap={translationSnapMm * scale}
+        rotationSnap={THREE.MathUtils.degToRad(rotationSnapDeg)}
         onObjectChange={() => {
           const p = group.current?.position;
           const r = group.current?.rotation;
@@ -299,7 +375,7 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
   );
 }
 
-function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showMeshDebug, onSelect, onTransform, transformMode, translationSnapMm }: {
+function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showMeshDebug, onSelect, onTransform, transformMode, translationSnapMm, rotationSnapDeg }: {
   body: SoftMagneticBody;
   selected: boolean;
   transformEnabled: boolean;
@@ -309,6 +385,7 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
   onTransform: (position: Vec3, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
   translationSnapMm: number;
+  rotationSnapDeg: number;
 }) {
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
@@ -369,6 +446,7 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
         mode={transformMode}
         size={1.05}
         translationSnap={translationSnapMm * scale}
+        rotationSnap={THREE.MathUtils.degToRad(rotationSnapDeg)}
         onObjectChange={() => {
           const position = group.current?.position;
           const nextRotation = group.current?.rotation;
@@ -386,7 +464,46 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
   );
 }
 
-function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm }: {
+const SENSITIVE_AXIS_COLORS: Record<SensorSensitiveAxis, string> = {
+  x: "#ff6257",
+  y: "#25c873",
+  z: "#4f86ff",
+};
+
+function SensitiveAxisGuide({ axis, origin, length }: {
+  axis: SensorSensitiveAxis;
+  origin: Vec3;
+  length: number;
+}) {
+  const rotation: Vec3 = axis === "x"
+    ? [0, 0, -Math.PI / 2]
+    : axis === "z"
+      ? [Math.PI / 2, 0, 0]
+      : [0, 0, 0];
+  const coneHeight = 0.00062;
+  const shaftLength = Math.max(0.0004, length - coneHeight * 0.45);
+  const color = SENSITIVE_AXIS_COLORS[axis];
+  const ignoreRaycast = () => undefined;
+
+  return (
+    <group position={origin} rotation={rotation}>
+      <mesh raycast={ignoreRaycast} renderOrder={40}>
+        <cylinderGeometry args={[0.000055, 0.000055, shaftLength * 2, 10]} />
+        <meshBasicMaterial color={color} depthTest={false} transparent opacity={0.95} />
+      </mesh>
+      <mesh raycast={ignoreRaycast} renderOrder={40} position={[0, length, 0]}>
+        <coneGeometry args={[0.00027, coneHeight, 12]} />
+        <meshBasicMaterial color={color} depthTest={false} transparent opacity={0.95} />
+      </mesh>
+      <mesh raycast={ignoreRaycast} renderOrder={40} position={[0, -length, 0]} rotation={[0, 0, Math.PI]}>
+        <coneGeometry args={[0.00027, coneHeight, 12]} />
+        <meshBasicMaterial color={color} depthTest={false} transparent opacity={0.95} />
+      </mesh>
+    </group>
+  );
+}
+
+function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm, rotationSnapDeg, showSensitiveAxes, theme }: {
   sensor: Sensor;
   selected: boolean;
   transformEnabled: boolean;
@@ -394,14 +511,19 @@ function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform
   onTransform: (position: Vec3, rotation: Vec3) => void;
   transformMode: "translate" | "rotate";
   translationSnapMm: number;
+  rotationSnapDeg: number;
+  showSensitiveAxes: boolean;
+  theme: FluxLabTheme;
 }) {
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
   const rotation = sensor.rotation.map((v) => THREE.MathUtils.degToRad(v)) as Vec3;
-  const definition = SENSOR_MODELS[sensor.model];
+  const definition = resolveSensorDefinition(sensor.model, sensor.packageVariant);
   const body = definition.bodyMm.map((v) => v * scale) as Vec3;
   const sensingOffsets = (definition.sensingOffsetsMm ?? [definition.sensingOffsetMm])
     .map((offset) => offset.map((v) => v * scale) as Vec3);
+  const sensitiveAxes = getSensorSensitiveAxes(sensor.model);
+  const sensitiveAxisLength = Math.max(0.0036, Math.max(...body) * 0.78);
   const leadAxisIndex = definition.leadAxis === "x" ? 0 : 1;
   const rowAxisIndex = leadAxisIndex === 0 ? 1 : 0;
   const leadLength = Math.max(0.0002, (definition.leadSpanMm * scale - body[leadAxisIndex]) / 2);
@@ -410,19 +532,31 @@ function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform
     <group ref={group} position={sensor.position.map((v) => v * scale) as Vec3} rotation={rotation}>
       <mesh onClick={(event) => { event.stopPropagation(); onSelect(); }}>
         <boxGeometry args={body} />
-        <meshStandardMaterial color={selected ? "#167a5a" : "#212d29"} roughness={0.65} />
+        <meshStandardMaterial color={selected ? "#167a5a" : theme === "dark" ? "#4b5c55" : "#212d29"} roughness={0.65} />
       </mesh>
-      {[-1, 1].flatMap((side, sideIndex) => Array.from({ length: definition.pinRows[sideIndex] }, (_, index) => {
-        const pinCount = definition.pinRows[sideIndex];
-        const alongRow = pinCount === 1 ? 0 : (index / (pinCount - 1) - .5) * body[rowAxisIndex] * .72;
-        const noLeadOffset = definition.packageStyle === "no-lead" ? leadLength / 2 : 0;
-        const contactCenter = side * (body[leadAxisIndex] / 2 + leadLength / 2 - noLeadOffset);
-        const position: Vec3 = definition.leadAxis === "x" ? [contactCenter, alongRow, -body[2] * .48] : [alongRow, contactCenter, -body[2] * .48];
-        const contactSize = definition.packageStyle === "no-lead"
-          ? (definition.leadAxis === "x" ? [0.00034, 0.00028, 0.00005] : [0.00028, 0.00034, 0.00005] as Vec3)
-          : leadSize;
-        return <mesh key={`${side}-${index}`} position={position}><boxGeometry args={contactSize} /><meshStandardMaterial color="#b8b9b6" metalness={.55} roughness={.35} /></mesh>;
-      }))}
+      {definition.leadLayout === "single-row"
+        ? Array.from({ length: definition.pinRows[0] }, (_, index) => {
+          const visibleLength = (definition.renderedLeadLengthMm ?? 4) * scale;
+          const pitch = (definition.leadPitchMm ?? 1.27) * scale;
+          const position: Vec3 = [
+            (index - (definition.pinRows[0] - 1) / 2) * pitch,
+            -body[1] / 2 - visibleLength / 2,
+            -body[2] * .2,
+          ];
+          const contactSize: Vec3 = [0.0004, visibleLength, 0.0004];
+          return <mesh key={`single-${index}`} position={position}><boxGeometry args={contactSize} /><meshStandardMaterial color="#b8b9b6" metalness={.55} roughness={.35} /></mesh>;
+        })
+        : [-1, 1].flatMap((side, sideIndex) => Array.from({ length: definition.pinRows[sideIndex] }, (_, index) => {
+          const pinCount = definition.pinRows[sideIndex];
+          const alongRow = pinCount === 1 ? 0 : (index / (pinCount - 1) - .5) * body[rowAxisIndex] * .72;
+          const noLeadOffset = definition.packageStyle === "no-lead" ? leadLength / 2 : 0;
+          const contactCenter = side * (body[leadAxisIndex] / 2 + leadLength / 2 - noLeadOffset);
+          const position: Vec3 = definition.leadAxis === "x" ? [contactCenter, alongRow, -body[2] * .48] : [alongRow, contactCenter, -body[2] * .48];
+          const contactSize = definition.packageStyle === "no-lead"
+            ? (definition.leadAxis === "x" ? [0.00034, 0.00028, 0.00005] : [0.00028, 0.00034, 0.00005] as Vec3)
+            : leadSize;
+          return <mesh key={`${side}-${index}`} position={position}><boxGeometry args={contactSize} /><meshStandardMaterial color="#b8b9b6" metalness={.55} roughness={.35} /></mesh>;
+        }))}
       <mesh position={[body[0] * .34, body[1] * .34, body[2] * .51]}>
         <sphereGeometry args={[0.00016, 16, 8]} />
         <meshStandardMaterial color="#f4eee0" />
@@ -431,11 +565,9 @@ function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform
           <sphereGeometry args={[0.00018, 16, 8]} />
           <meshBasicMaterial color="#f0b447" depthTest={false} />
         </mesh>)}
-      {(!selected || !transformEnabled) && <>
-        <primitive object={new THREE.ArrowHelper(new THREE.Vector3(1,0,0), new THREE.Vector3(), .004, 0xdb5f52, .001, .0006)} />
-        <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(), .004, 0x167a5a, .001, .0006)} />
-        <primitive object={new THREE.ArrowHelper(new THREE.Vector3(0,0,1), new THREE.Vector3(), .004, 0x3f69c5, .001, .0006)} />
-      </>}
+      {showSensitiveAxes && sensingOffsets.flatMap((sensingOffset, siteIndex) => sensitiveAxes.map((axis) => (
+        <SensitiveAxisGuide key={`${siteIndex}-${axis}`} axis={axis} origin={sensingOffset} length={sensitiveAxisLength} />
+      )))}
     </group>
   );
 
@@ -448,6 +580,7 @@ function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform
         mode={transformMode}
         size={1.05}
         translationSnap={translationSnapMm * scale}
+        rotationSnap={THREE.MathUtils.degToRad(rotationSnapDeg)}
         onObjectChange={() => {
           const position = group.current?.position;
           const nextRotation = group.current?.rotation;
@@ -476,7 +609,7 @@ function FieldArrow({ point, vector, max }: { point: Vec3; vector: Vec3; max: nu
   return <primitive object={object} />;
 }
 
-function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onSensorMove, onSensorRotate, transformMode, transformLocked, translationSnapMm, showArrows, showLines, showMeshDebug }: {
+function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onSensorMove, onSensorRotate, transformMode, transformLocked, translationSnapMm, rotationSnapDeg, showArrows, showLines, showMeshDebug, showSensitiveAxes, theme }: {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
   sensors: Sensor[];
@@ -492,25 +625,29 @@ function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, o
   transformMode: "translate" | "rotate";
   transformLocked: boolean;
   translationSnapMm: number;
+  rotationSnapDeg: number;
   showArrows: boolean;
   showLines: boolean;
   showMeshDebug: boolean;
+  showSensitiveAxes: boolean;
+  theme: FluxLabTheme;
 }) {
   const max = simulation?.plane.magnitudes.reduce((a, b) => Math.max(a, b), 0) ?? 1;
+  const dark = theme === "dark";
   return (
     <Canvas camera={{ position: [0.024, 0.021, 0.025], fov: 43, near: 0.0001, far: 10 }} onPointerMissed={() => onSelect("")}>
-      <color attach="background" args={["#e9e9e3"]} />
-      <ambientLight intensity={1.5} />
+      <color attach="background" args={[dark ? "#0d1310" : "#e9e9e3"]} />
+      <ambientLight intensity={dark ? 1.25 : 1.5} />
       <directionalLight position={[.02,.03,.04]} intensity={2.2} />
-      <Grid args={[.04, .04]} cellSize={.001} sectionSize={.005} cellColor="#c7cbc5" sectionColor="#9ca69f" fadeDistance={.065} infiniteGrid />
+      <Grid args={[.04, .04]} cellSize={.001} sectionSize={.005} cellColor={dark ? "#26332d" : "#c7cbc5"} sectionColor={dark ? "#4b6057" : "#9ca69f"} fadeDistance={.065} infiniteGrid />
       <axesHelper args={[.014]} />
       {magnets.map((magnet) => (
-        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMagnetMove(magnet.id, position); if (transformMode === "rotate") onMagnetRotate(magnet.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} />
+        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMagnetMove(magnet.id, position); if (transformMode === "rotate") onMagnetRotate(magnet.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
       ))}
       {softBodies.map((body) => (
-        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} />
+        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
       ))}
-      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} transformEnabled={!transformLocked} onSelect={() => onSelect(sensor.id)} onTransform={(position, rotation) => { onSensorMove(sensor.id, position); if (transformMode === "rotate") onSensorRotate(sensor.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} />)}
+      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} transformEnabled={!transformLocked} onSelect={() => onSelect(sensor.id)} onTransform={(position, rotation) => { onSensorMove(sensor.id, position); if (transformMode === "rotate") onSensorRotate(sensor.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showSensitiveAxes={showSensitiveAxes} theme={theme} />)}
       {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
       {showLines && simulation?.lines.map((points, i) => points.length > 1 && (
         <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={0.78} />
@@ -730,8 +867,8 @@ function DualHallSwitchChart({ result, name }: {
     <div className="sensor-chart">
       <div className="chart-title"><span>Dual-unipolar X hysteresis</span><span>−Bx / +Bx</span></div>
       <svg viewBox="0 0 320 112" role="img" aria-label={`${name} X-axis dual-unipolar Hall switch threshold graph`}>
-        <rect x="18" y="22" width={scaleX(-result.operateMt) - 18} height="66" fill="#edf3fb" />
-        <rect x={scaleX(result.operateMt)} y="22" width={302 - scaleX(result.operateMt)} height="66" fill="#edf7f2" />
+        <rect x="18" y="22" width={scaleX(-result.operateMt) - 18} height="66" fill="var(--chart-zone-negative)" />
+        <rect x={scaleX(result.operateMt)} y="22" width={302 - scaleX(result.operateMt)} height="66" fill="var(--chart-zone-positive)" />
         <line x1="18" y1="58" x2="302" y2="58" className="chart-grid" />
         <line x1="160" y1="18" x2="160" y2="96" className="chart-grid" />
         {[-result.operateMt, -result.releaseMt, result.releaseMt, result.operateMt].map((threshold, index) => (
@@ -827,9 +964,33 @@ function BenchComparisonPlot({ comparisons }: { comparisons: BenchComparison[] }
 }
 
 export default function Simulator() {
+  const [projectId, setProjectId] = useState(createProjectId);
   const [projectName, setProjectName] = useState(DEFAULT_PROJECT_NAME);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+  const [openProjectDialogOpen, setOpenProjectDialogOpen] = useState(false);
+  const [openProjectError, setOpenProjectError] = useState("");
+  const [addObjectMenuOpen, setAddObjectMenuOpen] = useState(false);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [saveNameDraft, setSaveNameDraft] = useState(DEFAULT_PROJECT_NAME);
+  const [saveProjectBusy, setSaveProjectBusy] = useState(false);
+  const [saveProjectError, setSaveProjectError] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [theme, setTheme] = useState<FluxLabTheme>("light");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [keybinds, setKeybinds] = useState<KeybindSettings>(cloneDefaultKeybinds);
+  const [recordingKeybind, setRecordingKeybind] = useState<ShortcutAction | null>(null);
+  const [keybindError, setKeybindError] = useState("");
+  const [shortcutStatus, setShortcutStatus] = useState("");
+  const [projectLibraryStatus, setProjectLibraryStatus] = useState<ProjectLibraryStatus>(DISCONNECTED_PROJECT_LIBRARY);
+  const [projectLibraryBusy, setProjectLibraryBusy] = useState(false);
+  const [projectLibraryError, setProjectLibraryError] = useState("");
+  const [projectLibraryMessage, setProjectLibraryMessage] = useState("");
+  const [repositoryDraft, setRepositoryDraft] = useState("");
+  const [createRepositoryIfMissing, setCreateRepositoryIfMissing] = useState(true);
+  const [projectVersions, setProjectVersions] = useState<ProjectVersion[]>([]);
+  const [loadedProjectVersionCommit, setLoadedProjectVersionCommit] = useState<string | null>(null);
+  const [libraryProjects, setLibraryProjects] = useState<LibraryProject[]>([]);
   const [magnets, setMagnets] = useState<Magnet[]>(initialMagnets);
   const [softBodies, setSoftBodies] = useState<SoftMagneticBody[]>([]);
   const [sensors, setSensors] = useState<Sensor[]>(initialSensors);
@@ -839,8 +1000,10 @@ export default function Simulator() {
   const [showLines, setShowLines] = useState(true);
   const [showArrows, setShowArrows] = useState(true);
   const [showMeshDebug, setShowMeshDebug] = useState(false);
+  const [showSensitiveAxes, setShowSensitiveAxes] = useState(false);
   const [transformMode, setTransformMode] = useState<"translate" | "rotate">("translate");
   const [translationSnapMm, setTranslationSnapMm] = useState(DEFAULT_TRANSLATION_SNAP_MM);
+  const [rotationSnapDeg, setRotationSnapDeg] = useState(DEFAULT_ROTATION_SNAP_DEG);
   const [motionEndpoint, setMotionEndpoint] = useState<"start" | "end">("start");
   const [referenceExample, setReferenceExample] = useState<string | null>(null);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
@@ -862,9 +1025,18 @@ export default function Simulator() {
   const [benchBusy, setBenchBusy] = useState(false);
   const [hasBenchmarkWorkspace, setHasBenchmarkWorkspace] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const newProjectCancelButton = useRef<HTMLButtonElement>(null);
+  const openProjectCloseButton = useRef<HTMLButtonElement>(null);
+  const firstAddObjectButton = useRef<HTMLButtonElement>(null);
+  const saveProjectForm = useRef<HTMLFormElement>(null);
   const saveNameInput = useRef<HTMLInputElement>(null);
   const validationInput = useRef<HTMLInputElement>(null);
   const benchmarkWorkspace = useRef<BenchmarkWorkspaceSnapshot | null>(null);
+  const themeInitialized = useRef(false);
+  const keybindsInitialized = useRef(false);
+  const sceneClipboard = useRef<SceneClipboard | null>(null);
+  const sceneClipboardPasteCount = useRef(0);
+  const shortcutStatusTimer = useRef<number | null>(null);
   const simulationRequest = useRef(0);
   const liveSimulationAbort = useRef<AbortController | null>(null);
   const motionAbort = useRef<AbortController | null>(null);
@@ -900,7 +1072,10 @@ export default function Simulator() {
   const selectedSoftBody = softBodies.find((body) => body.id === selectedId) ?? null;
   const selectedSensor = sensors.find((item) => item.id === selectedId) ?? null;
   const activeSensor = selectedSensor ?? sensors[0] ?? null;
-  const sensorModel = SENSOR_MODELS[activeSensor?.model ?? "tmag5170-a1"];
+  const sensorModel = resolveSensorDefinition(
+    activeSensor?.model ?? "tmag5170-a1",
+    activeSensor?.packageVariant,
+  );
   const selectedMaterial = selected ? getMaterial(selected.materialId) : null;
   const selectedGrade = selected ? getGrade(selected.materialId, selected.gradeId) : null;
   const selectedSoftMaterial = selectedSoftBody ? getSoftMaterial(selectedSoftBody.materialId) : null;
@@ -911,6 +1086,103 @@ export default function Simulator() {
   const selectedSoftResult = selectedSoftBody
     ? simulation?.soft_material_results.find((result) => result.id === selectedSoftBody.id) ?? null
     : null;
+  const transformEditingLocked = motionPlaying || motionPreparing || Boolean(motionFrames);
+  const projectVersionRows = buildProjectVersionRows(projectVersions, loadedProjectVersionCommit);
+
+  const chooseTheme = (nextTheme: FluxLabTheme) => {
+    setTheme(nextTheme);
+  };
+
+  const closeSettings = () => {
+    setRecordingKeybind(null);
+    setKeybindError("");
+    setSettingsOpen(false);
+  };
+
+  const toggleSettings = () => {
+    if (settingsOpen) {
+      setRecordingKeybind(null);
+      setKeybindError("");
+    }
+    setSettingsOpen((open) => !open);
+  };
+
+  const chooseSettingsTab = (tab: SettingsTab) => {
+    if (tab !== "keybinds") {
+      setRecordingKeybind(null);
+      setKeybindError("");
+    }
+    setSettingsTab(tab);
+  };
+
+  useEffect(() => {
+    if (!themeInitialized.current) {
+      themeInitialized.current = true;
+      let storedTheme: FluxLabTheme = "light";
+      try {
+        storedTheme = window.localStorage.getItem("fluxlab-theme") === "dark" ? "dark" : "light";
+      } catch {
+        storedTheme = "light";
+      }
+      document.documentElement.dataset.theme = storedTheme;
+      const frame = window.requestAnimationFrame(() => setTheme(storedTheme));
+      return () => window.cancelAnimationFrame(frame);
+    }
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem("fluxlab-theme", theme);
+    } catch {
+      // The theme still applies for this session when browser storage is unavailable.
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    if (!keybindsInitialized.current) {
+      keybindsInitialized.current = true;
+      let storedKeybinds = cloneDefaultKeybinds();
+      try {
+        storedKeybinds = normalizeStoredKeybindSettings(JSON.parse(window.localStorage.getItem("fluxlab-keybinds") ?? "null"));
+      } catch {
+        storedKeybinds = cloneDefaultKeybinds();
+      }
+      const frame = window.requestAnimationFrame(() => setKeybinds(storedKeybinds));
+      return () => window.cancelAnimationFrame(frame);
+    }
+    try {
+      const storedValue = JSON.parse(window.localStorage.getItem("fluxlab-keybinds") ?? "null");
+      if (!isCurrentKeybindStorage(storedValue)) {
+        const migratedKeybinds = normalizeStoredKeybindSettings(storedValue);
+        window.localStorage.setItem("fluxlab-keybinds", JSON.stringify(keybindStorageValue(migratedKeybinds)));
+        const frame = window.requestAnimationFrame(() => setKeybinds(migratedKeybinds));
+        return () => window.cancelAnimationFrame(frame);
+      }
+      window.localStorage.setItem("fluxlab-keybinds", JSON.stringify(keybindStorageValue(keybinds)));
+    } catch {
+      // Shortcuts remain active for this session when browser storage is unavailable.
+    }
+  }, [keybinds]);
+
+  useEffect(() => () => {
+    if (shortcutStatusTimer.current !== null) window.clearTimeout(shortcutStatusTimer.current);
+  }, []);
+
+  useEffect(() => {
+    if (!newProjectDialogOpen) return;
+    const frame = window.requestAnimationFrame(() => newProjectCancelButton.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [newProjectDialogOpen]);
+
+  useEffect(() => {
+    if (!openProjectDialogOpen) return;
+    const frame = window.requestAnimationFrame(() => openProjectCloseButton.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [openProjectDialogOpen]);
+
+  useEffect(() => {
+    if (!addObjectMenuOpen) return;
+    const frame = window.requestAnimationFrame(() => firstAddObjectButton.current?.focus());
+    return () => window.cancelAnimationFrame(frame);
+  }, [addObjectMenuOpen]);
 
   useEffect(() => {
     if (!saveDialogOpen) return;
@@ -920,6 +1192,59 @@ export default function Simulator() {
     });
     return () => window.cancelAnimationFrame(frame);
   }, [saveDialogOpen]);
+
+  useEffect(() => {
+    let active = true;
+    getProjectLibraryStatus(API).then((status) => {
+      if (!active) return;
+      setProjectLibraryStatus(status);
+      setRepositoryDraft((current) => current || (status.github_login ? `${status.github_login}/FluxLab-Projects` : ""));
+    }).catch((cause) => {
+      if (active) setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!settingsOpen || settingsTab !== "history" || !projectLibraryStatus.connected) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setProjectLibraryBusy(true);
+      Promise.all([getProjectHistory(API, projectId), getLibraryProjects(API)]).then(([versions, projects]) => {
+        if (!active) return;
+        setProjectVersions(versions);
+        setLibraryProjects(projects);
+      }).catch((cause) => {
+        if (active) setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+      }).finally(() => {
+        if (active) setProjectLibraryBusy(false);
+      });
+    }, 0);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [projectId, projectLibraryStatus.connected, settingsOpen, settingsTab]);
+
+  useEffect(() => {
+    if (!openProjectDialogOpen || !projectLibraryStatus.connected) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setProjectLibraryBusy(true);
+      setProjectLibraryError("");
+      getLibraryProjects(API).then((projects) => {
+        if (active) setLibraryProjects(projects);
+      }).catch((cause) => {
+        if (active) setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+      }).finally(() => {
+        if (active) setProjectLibraryBusy(false);
+      });
+    }, 0);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [openProjectDialogOpen, projectLibraryStatus.connected]);
 
   useEffect(() => {
     if (motionFrames || motionPreparing) return;
@@ -1265,6 +1590,13 @@ export default function Simulator() {
     setSelectedId(next.id);
   };
 
+  const addObjectFromMenu = (kind: AddObjectKind) => {
+    setAddObjectMenuOpen(false);
+    if (kind === "cylinder" || kind === "cuboid") addMagnet(kind);
+    else if (kind === "soft-body") addSoftBody();
+    else addSensor();
+  };
+
   const duplicate = () => {
     if (!selected) return;
     const id = `magnet-${crypto.randomUUID()}`;
@@ -1305,6 +1637,86 @@ export default function Simulator() {
       },
     }));
     setSelectedId(id);
+  };
+
+  const announceShortcut = (message: string) => {
+    if (shortcutStatusTimer.current !== null) window.clearTimeout(shortcutStatusTimer.current);
+    setShortcutStatus(message);
+    shortcutStatusTimer.current = window.setTimeout(() => {
+      setShortcutStatus("");
+      shortcutStatusTimer.current = null;
+    }, 1600);
+  };
+
+  const copySelectedObject = () => {
+    if (selected) {
+      sceneClipboard.current = cloneSceneClipboard({
+        kind: "magnet",
+        object: selected,
+        target: motionTargets[selected.id] ?? { position: selected.position, rotation: selected.rotation },
+      });
+      sceneClipboardPasteCount.current = 0;
+      return selected.name;
+    }
+    if (selectedSoftBody) {
+      sceneClipboard.current = cloneSceneClipboard({
+        kind: "soft-body",
+        object: selectedSoftBody,
+        target: motionTargets[selectedSoftBody.id] ?? { position: selectedSoftBody.position, rotation: selectedSoftBody.rotation },
+      });
+      sceneClipboardPasteCount.current = 0;
+      return selectedSoftBody.name;
+    }
+    if (selectedSensor) {
+      sceneClipboard.current = cloneSceneClipboard({
+        kind: "sensor",
+        object: selectedSensor,
+        target: motionTargets[selectedSensor.id] ?? { position: selectedSensor.position, rotation: selectedSensor.rotation },
+      });
+      sceneClipboardPasteCount.current = 0;
+      return selectedSensor.name;
+    }
+    return null;
+  };
+
+  const pasteSceneObject = (): { state: "pasted"; name: string } | { state: "empty" | "locked" } => {
+    const clipboard = sceneClipboard.current;
+    if (!clipboard) return { state: "empty" };
+    if (transformEditingLocked) return { state: "locked" };
+
+    invalidateMotionRun();
+    const idPrefix = clipboard.kind === "magnet" ? "magnet" : clipboard.kind === "soft-body" ? "soft-body" : "sensor";
+    const id = `${idPrefix}-${crypto.randomUUID()}`;
+    const names = [...magnets, ...softBodies, ...sensors].map((item) => item.name);
+    const pasted = pasteSceneClipboard(clipboard, id, names, 2 * (sceneClipboardPasteCount.current + 1));
+
+    if (pasted.kind === "magnet") {
+      setMagnets((items) => [...items, pasted.object]);
+    } else if (pasted.kind === "soft-body") {
+      setSoftBodies((items) => [...items, pasted.object]);
+    } else {
+      setSensors((items) => [...items, pasted.object]);
+    }
+    setMotionTargets((current) => ({ ...current, [id]: pasted.target }));
+    setSelectedId(id);
+    sceneClipboardPasteCount.current += 1;
+    return { state: "pasted", name: pasted.object.name };
+  };
+
+  const deleteSelectedObject = () => {
+    const object = selected ?? selectedSoftBody ?? selectedSensor;
+    if (!object) return null;
+    invalidateMotionRun();
+    if (selected) setMagnets((items) => items.filter((item) => item.id !== selected.id));
+    else if (selectedSoftBody) setSoftBodies((items) => items.filter((item) => item.id !== selectedSoftBody.id));
+    else {
+      setSensors((items) => items.filter((item) => item.id !== object.id));
+      setSwitchStates((current) => Object.fromEntries(Object.entries(current).filter(([sensorId]) => sensorId !== object.id)));
+      setDualSwitchStates((current) => Object.fromEntries(Object.entries(current).filter(([sensorId]) => sensorId !== object.id)));
+    }
+    setMotionTargets((current) => Object.fromEntries(Object.entries(current).filter(([objectId]) => objectId !== object.id)));
+    setSelectedId("");
+    return object.name;
   };
 
   const deleteMagnet = (id: string) => {
@@ -1350,8 +1762,10 @@ export default function Simulator() {
         showLines,
         showArrows,
         showMeshDebug,
+        showSensitiveAxes,
         transformMode,
         translationSnapMm,
+        rotationSnapDeg,
         motionEndpoint,
         motionTargets,
         motionSteps,
@@ -1376,6 +1790,7 @@ export default function Simulator() {
     setShowLines(true);
     setShowArrows(true);
     setShowMeshDebug(false);
+    setShowSensitiveAxes(false);
     setSwitchStates({});
     setDualSwitchStates({});
     setReferenceExample(benchmark.id);
@@ -1405,8 +1820,10 @@ export default function Simulator() {
     setShowLines(restored.showLines);
     setShowArrows(restored.showArrows);
     setShowMeshDebug(restored.showMeshDebug);
+    setShowSensitiveAxes(restored.showSensitiveAxes);
     setTransformMode(restored.transformMode);
     setTranslationSnapMm(restored.translationSnapMm);
+    setRotationSnapDeg(restored.rotationSnapDeg);
     setMotionEndpoint(restored.motionEndpoint);
     setMotionTargets(restored.motionTargets);
     setMotionSteps(restored.motionSteps);
@@ -1428,22 +1845,30 @@ export default function Simulator() {
     setSelectedId(sample.sensorId ?? benchmark.selectedSensorId);
   };
 
-  const downloadProject = (name: string) => {
+  const buildProjectSnapshot = (name: string, savedAt?: string | null) => {
     const normalizedName = normalizeProjectName(name);
     const benchmark = getReferenceBenchmark(referenceExample);
-    const project = createFluxLabProject({
+    return createFluxLabProject({
+      projectId,
       projectName: normalizedName,
+      savedAt,
       magnets,
       softBodies,
       sensors,
       plane,
       planeOffset,
       translationSnapMm,
+      rotationSnapDeg,
       motionSteps,
       motionTargets,
       motionStarts,
       referenceId: benchmark?.id,
     });
+  };
+
+  const downloadProject = (name: string, savedAt: string) => {
+    const normalizedName = normalizeProjectName(name);
+    const project = buildProjectSnapshot(normalizedName, savedAt);
     const blob = new Blob([JSON.stringify(project, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -1455,15 +1880,257 @@ export default function Simulator() {
 
   const openSaveDialog = () => {
     setSaveNameDraft(projectName);
+    setSaveProjectError("");
     setSaveDialogOpen(true);
   };
 
-  const saveNamedProject = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const normalizedName = normalizeProjectName(saveNameDraft);
-    setProjectName(normalizedName);
+  const openProjectDialog = () => {
+    setProjectLibraryError("");
+    setOpenProjectError("");
+    setOpenProjectDialogOpen(true);
+  };
+
+  const showGitHubConnectionSettings = () => {
+    setOpenProjectDialogOpen(false);
+    setSettingsTab("general");
+    setSettingsOpen(true);
+  };
+
+  const confirmNewProject = () => {
+    const freshMagnets = structuredClone(initialMagnets);
+    const freshSensors = structuredClone(initialSensors);
+    liveSimulationAbort.current?.abort();
+    liveSimulationAbort.current = null;
+    simulationRequest.current += 1;
+    invalidateMotionRun();
+    benchmarkWorkspace.current = null;
+    sceneClipboard.current = null;
+    sceneClipboardPasteCount.current = 0;
+    if (shortcutStatusTimer.current !== null) window.clearTimeout(shortcutStatusTimer.current);
+    shortcutStatusTimer.current = null;
+
+    setNewProjectDialogOpen(false);
+    setOpenProjectDialogOpen(false);
+    setOpenProjectError("");
+    setAddObjectMenuOpen(false);
     setSaveDialogOpen(false);
-    downloadProject(normalizedName);
+    setSettingsOpen(false);
+    setSettingsTab("general");
+    setProjectId(createProjectId());
+    setProjectName(DEFAULT_PROJECT_NAME);
+    setLastSavedAt(null);
+    setSaveNameDraft(DEFAULT_PROJECT_NAME);
+    setSaveProjectError("");
+    setProjectVersions([]);
+    setLoadedProjectVersionCommit(null);
+    setProjectLibraryError("");
+    setProjectLibraryMessage("");
+    setRecordingKeybind(null);
+    setKeybindError("");
+    setShortcutStatus("");
+
+    setMagnets(freshMagnets);
+    setSoftBodies([]);
+    setSensors(freshSensors);
+    setSelectedId(freshMagnets[0]?.id ?? freshSensors[0]?.id ?? "");
+    setPlane("xy");
+    setPlaneOffset(0);
+    setShowLines(true);
+    setShowArrows(true);
+    setShowMeshDebug(false);
+    setShowSensitiveAxes(false);
+    setTransformMode("translate");
+    setTranslationSnapMm(DEFAULT_TRANSLATION_SNAP_MM);
+    setRotationSnapDeg(DEFAULT_ROTATION_SNAP_DEG);
+    setMaterialQuality("preview");
+    setSimulation(null);
+    setBusy(true);
+    setError("");
+
+    setMotionTargets(captureSceneTransforms([...freshMagnets, ...freshSensors]));
+    setMotionSteps(DEFAULT_MOTION_STEPS);
+    setMotionEndpoint("start");
+    setSwitchStates({});
+    setDualSwitchStates({});
+    setReferenceExample(null);
+    setBenchComparisons([]);
+    setBenchFileName("");
+    setBenchBusy(false);
+    setHasBenchmarkWorkspace(false);
+    if (fileInput.current) fileInput.current.value = "";
+    if (validationInput.current) validationInput.current.value = "";
+  };
+
+  const saveProjectWithName = async (name: string, quickSave = false) => {
+    if (saveProjectBusy) return false;
+    const normalizedName = normalizeProjectName(name);
+    setSaveProjectBusy(true);
+    setSaveProjectError("");
+    try {
+      if (projectLibraryStatus.connected) {
+        const result = await checkpointProject(API, projectId, normalizedName, buildProjectSnapshot(normalizedName));
+        setProjectName(normalizedName);
+        setLastSavedAt(result.saved_at);
+        setSaveDialogOpen(false);
+        setProjectLibraryMessage(result.warning
+          ?? (result.created ? `Saved ${normalizedName} to GitHub history.` : "No project changes since the last version."));
+        setProjectLibraryError("");
+        const [status, versions, projects] = await Promise.all([
+          getProjectLibraryStatus(API),
+          getProjectHistory(API, projectId),
+          getLibraryProjects(API),
+        ]);
+        setProjectLibraryStatus(status);
+        setProjectVersions(versions);
+        setLoadedProjectVersionCommit(versions[0]?.commit ?? null);
+        setLibraryProjects(projects);
+      } else {
+        const savedAt = new Date().toISOString();
+        setProjectName(normalizedName);
+        setLastSavedAt(savedAt);
+        setSaveDialogOpen(false);
+        downloadProject(normalizedName, savedAt);
+      }
+      if (quickSave) announceShortcut(`Saved ${normalizedName}`);
+      return true;
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setSaveProjectError(message);
+      if (quickSave) setError(`Quick save failed: ${message}`);
+      return false;
+    } finally {
+      setSaveProjectBusy(false);
+    }
+  };
+
+  const saveNamedProject = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await saveProjectWithName(saveNameDraft);
+  };
+
+  function quickSaveProject() {
+    if (saveProjectBusy) {
+      announceShortcut("A project save is already in progress");
+      return;
+    }
+    if (!lastSavedAt) {
+      openSaveDialog();
+      return;
+    }
+    void saveProjectWithName(projectName, true);
+  }
+
+  useEffect(() => {
+    const handleKeyboardShortcut = (event: KeyboardEvent) => {
+      if (recordingKeybind) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === "Escape") {
+          setRecordingKeybind(null);
+          setKeybindError("");
+          return;
+        }
+        const candidate = keybindFromKeyboardEvent(event);
+        if (!candidate) return;
+        if (!isSafeKeybind(candidate)) {
+          setKeybindError("Use Ctrl, Alt, or Meta with a key, or choose F1–F12.");
+          return;
+        }
+        const conflictingAction = (Object.keys(keybinds) as ShortcutAction[]).find((action) => (
+          action !== recordingKeybind && keybindsEqual(candidate, keybinds[action])
+        ));
+        if (conflictingAction) {
+          setKeybindError(`That shortcut is already assigned to ${SHORTCUT_LABELS[conflictingAction].toLowerCase()}.`);
+          return;
+        }
+        setKeybinds((current) => ({ ...current, [recordingKeybind]: candidate }));
+        setRecordingKeybind(null);
+        setKeybindError("");
+        announceShortcut(`${SHORTCUT_LABELS[recordingKeybind]} shortcut updated`);
+        return;
+      }
+
+      if (event.repeat) return;
+      if (keybindMatches(event, keybinds.quickSave)) {
+        event.preventDefault();
+        if (newProjectDialogOpen || openProjectDialogOpen || addObjectMenuOpen) return;
+        if (saveDialogOpen) {
+          if (!saveProjectBusy) saveProjectForm.current?.requestSubmit();
+          return;
+        }
+        quickSaveProject();
+        return;
+      }
+
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      if (saveDialogOpen || newProjectDialogOpen || openProjectDialogOpen || addObjectMenuOpen) return;
+
+      if (keybindMatches(event, keybinds.addObject)) {
+        event.preventDefault();
+        setAddObjectMenuOpen(true);
+        return;
+      }
+      if (keybindMatches(event, keybinds.copy)) {
+        event.preventDefault();
+        const copiedName = copySelectedObject();
+        announceShortcut(copiedName ? `Copied ${copiedName}` : "Select a scene object to copy");
+        return;
+      }
+      if (keybindMatches(event, keybinds.paste)) {
+        event.preventDefault();
+        const result = pasteSceneObject();
+        if (result.state === "pasted") announceShortcut(`Pasted ${result.name}`);
+        else if (result.state === "locked") announceShortcut("Choose Start or End to clear prepared motion before pasting");
+        else announceShortcut("Copy a scene object before pasting");
+        return;
+      }
+      if (keybindMatches(event, keybinds.deleteObject)) {
+        event.preventDefault();
+        const deletedName = deleteSelectedObject();
+        announceShortcut(deletedName ? `Deleted ${deletedName}` : "Select a scene object to delete");
+      }
+    };
+    window.addEventListener("keydown", handleKeyboardShortcut);
+    return () => window.removeEventListener("keydown", handleKeyboardShortcut);
+  });
+
+  const loadProjectState = (project: FluxLabProjectState, versionCommit: string | null = null) => {
+    benchmarkWorkspace.current = null;
+    setOpenProjectDialogOpen(false);
+    setOpenProjectError("");
+    setError("");
+    setAddObjectMenuOpen(false);
+    sceneClipboard.current = null;
+    sceneClipboardPasteCount.current = 0;
+    if (shortcutStatusTimer.current !== null) window.clearTimeout(shortcutStatusTimer.current);
+    shortcutStatusTimer.current = null;
+    setRecordingKeybind(null);
+    setKeybindError("");
+    setShortcutStatus("");
+    setHasBenchmarkWorkspace(false);
+    setProjectId(project.projectId ?? createProjectId());
+    setProjectName(project.name);
+    setLastSavedAt(project.savedAt ?? null);
+    setMagnets(project.magnets);
+    setSoftBodies(project.softBodies);
+    setMotionTargets(project.motion.targets);
+    setMotionSteps(project.motion.steps);
+    setMotionStarts(null);
+    setMotionFrame(1);
+    setMotionPlaying(false);
+    setMotionFrames(null);
+    setMotionProgress(0);
+    setMotionEndpoint("start");
+    setSensors(project.sensors);
+    setPlane(project.view.plane);
+    setPlaneOffset(project.view.planeOffset);
+    setTranslationSnapMm(project.view.translationSnapMm);
+    setRotationSnapDeg(project.view.rotationSnapDeg);
+    setSelectedId(project.magnets[0]?.id ?? project.softBodies[0]?.id ?? project.sensors[0]?.id ?? "");
+    setReferenceExample(getReferenceBenchmark(project.reference?.id)?.id ?? null);
+    setProjectVersions([]);
+    setLoadedProjectVersionCommit(versionCommit);
   };
 
   const importProject = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -1471,27 +2138,132 @@ export default function Simulator() {
     if (!file) return;
     try {
       const project = parseFluxLabProjectJson(await file.text(), projectNameFromFileName(file.name));
-      benchmarkWorkspace.current = null;
-      setHasBenchmarkWorkspace(false);
-      setProjectName(project.name);
-      setMagnets(project.magnets);
-      setSoftBodies(project.softBodies);
-      setMotionTargets(project.motion.targets);
-      setMotionSteps(project.motion.steps);
-      setMotionStarts(null);
-      setMotionFrame(1);
-      setMotionPlaying(false);
-      setMotionFrames(null);
-      setMotionProgress(0);
-      setMotionEndpoint("start");
-      setSensors(project.sensors);
-      setPlane(project.view.plane);
-      setPlaneOffset(project.view.planeOffset);
-      setTranslationSnapMm(project.view.translationSnapMm);
-      setSelectedId(project.magnets[0]?.id ?? project.softBodies[0]?.id ?? project.sensors[0]?.id ?? "");
-      setReferenceExample(getReferenceBenchmark(project.reference?.id)?.id ?? null);
-    } catch { setError("That file is not a valid FluxLab project."); }
+      if (window.confirm(`Open “${project.name}” from this computer? Unsaved workspace changes will be replaced.`)) {
+        loadProjectState(project);
+      }
+    } catch {
+      setOpenProjectError("That file is not a valid FluxLab project.");
+      setError("That file is not a valid FluxLab project.");
+    }
     event.target.value = "";
+  };
+
+  const exportCurrentProject = () => {
+    const savedAt = new Date().toISOString();
+    downloadProject(projectName, savedAt);
+    setProjectLibraryMessage("Exported a portable JSON snapshot.");
+  };
+
+  const connectGitHubProjectLibrary = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setProjectLibraryBusy(true);
+    setProjectLibraryError("");
+    setProjectLibraryMessage("");
+    try {
+      const status = await connectProjectLibrary(API, repositoryDraft, createRepositoryIfMissing);
+      setProjectLibraryStatus(status);
+      setRepositoryDraft(status.repository ?? repositoryDraft);
+      setLibraryProjects(await getLibraryProjects(API));
+      setProjectLibraryMessage(`Connected to ${status.repository}. Save project now creates Git history.`);
+    } catch (cause) {
+      setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProjectLibraryBusy(false);
+    }
+  };
+
+  const disconnectGitHubProjectLibrary = async () => {
+    setProjectLibraryBusy(true);
+    setProjectLibraryError("");
+    try {
+      const status = await disconnectProjectLibrary(API);
+      setProjectLibraryStatus(status);
+      setProjectVersions([]);
+      setLoadedProjectVersionCommit(null);
+      setLibraryProjects([]);
+      setSettingsTab("general");
+      setProjectLibraryMessage("Disconnected. The local clone and GitHub repository were left untouched.");
+    } catch (cause) {
+      setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProjectLibraryBusy(false);
+    }
+  };
+
+  const pushGitHubProjectLibrary = async () => {
+    setProjectLibraryBusy(true);
+    setProjectLibraryError("");
+    try {
+      const status = await pushProjectLibrary(API);
+      setProjectLibraryStatus(status);
+      setProjectLibraryMessage("Local project versions are synchronized with GitHub.");
+    } catch (cause) {
+      setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProjectLibraryBusy(false);
+    }
+  };
+
+  const syncGitHubProjectLibrary = async () => {
+    setProjectLibraryBusy(true);
+    setProjectLibraryError("");
+    try {
+      const status = await syncProjectLibrary(API);
+      setProjectLibraryStatus(status);
+      const [versions, projects] = await Promise.all([
+        getProjectHistory(API, projectId),
+        getLibraryProjects(API),
+      ]);
+      setProjectVersions(versions);
+      setLibraryProjects(projects);
+      setProjectLibraryMessage("Fetched the latest project history from GitHub.");
+    } catch (cause) {
+      setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProjectLibraryBusy(false);
+    }
+  };
+
+  const restoreGitHubProjectVersion = async (version: ProjectVersion) => {
+    if (!window.confirm(`Restore “${version.message}” from ${new Date(version.created_at).toLocaleString()}? Unsaved workspace changes will be replaced.`)) return;
+    setProjectLibraryBusy(true);
+    setProjectLibraryError("");
+    try {
+      const latestCommit = projectVersions[0]?.commit ?? null;
+      const restored = parseFluxLabProject(await restoreProjectVersion(API, projectId, version.commit), projectName);
+      loadProjectState(restored, version.commit);
+      setSettingsTab("history");
+      setProjectLibraryMessage(version.commit === latestCommit
+        ? "Restored the latest saved version."
+        : "Restored the selected version. Save project to record it as a new checkpoint.");
+      setProjectVersions(await getProjectHistory(API, restored.projectId ?? projectId));
+    } catch (cause) {
+      setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProjectLibraryBusy(false);
+    }
+  };
+
+  const openGitHubLibraryProject = async (libraryProject: LibraryProject) => {
+    if (libraryProject.project_id === projectId) return;
+    if (!window.confirm(`Open “${libraryProject.name}” from the GitHub project library? Unsaved workspace changes will be replaced.`)) return;
+    setProjectLibraryBusy(true);
+    setProjectLibraryError("");
+    try {
+      const [projectPayload, versions] = await Promise.all([
+        openLibraryProject(API, libraryProject.project_id),
+        getProjectHistory(API, libraryProject.project_id),
+      ]);
+      const opened = parseFluxLabProject(projectPayload, libraryProject.name);
+      loadProjectState(opened, versions[0]?.commit ?? null);
+      setSettingsTab("history");
+      setProjectVersions(versions);
+      setProjectLibraryMessage(`Opened ${opened.name} from the project library.`);
+    } catch (cause) {
+      setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProjectLibraryBusy(false);
+    }
   };
 
   const downloadBenchTemplate = () => {
@@ -1664,11 +2436,16 @@ export default function Simulator() {
       ? "Complete"
       : motionFrames && motionFrame > 1 ? "Paused"
         : motionFrames ? "Ready" : motionEndpoint === "end" ? "Editing end" : "Editing start";
-  const transformEditingLocked = motionPlaying || motionPreparing || Boolean(motionFrames);
   const motionObjectCount = magnets.length + softBodies.length + sensors.length;
   const benchValidationLabel = benchComparisons.length === 0
     ? "Bench pending"
     : benchComparisons.every((comparison) => comparison.passes) ? "Bench passed" : "Review failures";
+  const savedTimeLabel = lastSavedAt
+    ? new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(lastSavedAt))
+    : null;
+  const savedTimeTitle = lastSavedAt
+    ? `Last saved ${new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "long" }).format(new Date(lastSavedAt))}`
+    : null;
 
   return (
     <main className="app-shell">
@@ -1676,46 +2453,230 @@ export default function Simulator() {
         <div className="brand-mark">Φ</div>
         <div className="brand">FluxLab</div>
         <div className="tagline">Multi-magnet sensor workspace</div>
-        <div className="project-title" title={projectName}>
-          <span>Project</span>
-          <strong>{projectName}</strong>
+        <div className="project-title">
+          <span className="project-label">Project</span>
+          <strong title={projectName}>{projectName}</strong>
+          {savedTimeLabel && lastSavedAt && <span className="project-saved-state has-save" title={savedTimeTitle ?? undefined}>
+            <span className="saved-dot" aria-hidden="true" />
+            <time dateTime={lastSavedAt}>Saved {savedTimeLabel}</time>
+          </span>}
         </div>
         <div className="top-spacer" />
         <div className="status-pill"><span className="status-dot" />{busy ? "Calculating" : simulation?.engine ?? "Physics offline"}</div>
-        <button className="secondary-btn" onClick={() => fileInput.current?.click()}>Open</button>
+        <button className="secondary-btn new-project-button" onClick={() => setNewProjectDialogOpen(true)}>
+          <span className="new-project-long">New project</span><span className="new-project-short">New</span>
+        </button>
+        <button className="secondary-btn" onClick={openProjectDialog}>Open</button>
         <input ref={fileInput} type="file" accept="application/json" hidden onChange={importProject} />
         <button className="primary-btn" onClick={openSaveDialog}>Save project</button>
+        <button
+          className={`icon-btn settings-toggle ${settingsOpen ? "active" : ""}`}
+          aria-label={settingsOpen ? "Close settings" : "Open settings"}
+          aria-pressed={settingsOpen}
+          title={settingsOpen ? "Close settings" : "Open settings"}
+          onClick={toggleSettings}
+        ><span aria-hidden="true">⚙</span></button>
       </header>
+
+      {openProjectDialogOpen && <div
+        className="save-project-backdrop"
+        onMouseDown={(event) => { if (event.target === event.currentTarget && !projectLibraryBusy) setOpenProjectDialogOpen(false); }}
+      >
+        <section
+          className="save-project-dialog open-project-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="open-project-title"
+          aria-describedby="open-project-description"
+          onKeyDown={(event) => { if (event.key === "Escape" && !projectLibraryBusy) setOpenProjectDialogOpen(false); }}
+        >
+          <div className="open-project-dialog-head">
+            <div>
+              <div className="save-project-eyebrow">FluxLab projects</div>
+              <h2 id="open-project-title">Open a project</h2>
+            </div>
+            <button
+              ref={openProjectCloseButton}
+              type="button"
+              className="icon-btn"
+              disabled={projectLibraryBusy}
+              onClick={() => setOpenProjectDialogOpen(false)}
+            >Close</button>
+          </div>
+          <p id="open-project-description">Choose a project from your connected repository or open a portable FluxLab JSON file from this computer.</p>
+
+          <div className="open-project-sections">
+            <section className="open-project-source repository-source" aria-labelledby="repository-projects-title">
+              <div className="open-project-source-head">
+                <div>
+                  <span className="open-project-source-kicker">Versioned projects</span>
+                  <h3 id="repository-projects-title">GitHub repository</h3>
+                </div>
+                {projectLibraryStatus.connected && <span className="connection-state connected">Connected</span>}
+              </div>
+              {projectLibraryStatus.connected ? <>
+                <p className="open-project-source-copy">Projects saved in <strong>{projectLibraryStatus.repository}</strong>.</p>
+                {projectLibraryBusy && libraryProjects.length === 0 ? <div className="open-project-loading">Loading repository projects…</div>
+                  : libraryProjects.length === 0 ? <div className="open-project-empty">
+                    <strong>No saved projects yet</strong>
+                    <span>Save the current workspace to create the first repository project.</span>
+                  </div> : <div className="open-project-library-list">
+                    {libraryProjects.map((item) => {
+                      const isCurrent = item.project_id === projectId;
+                      return <button
+                        type="button"
+                        className={isCurrent ? "current" : ""}
+                        key={item.project_id}
+                        disabled={projectLibraryBusy || isCurrent}
+                        onClick={() => void openGitHubLibraryProject(item)}
+                      >
+                        <span className="open-project-item-mark" aria-hidden="true">{isCurrent ? "●" : "○"}</span>
+                        <span className="open-project-item-copy">
+                          <strong>{item.name}</strong>
+                          <small>{item.saved_at ? `Saved ${new Date(item.saved_at).toLocaleString()}` : "Saved project"}</small>
+                        </span>
+                        <span className="open-project-item-action">{isCurrent ? "Current" : "Open"}</span>
+                      </button>;
+                    })}
+                  </div>}
+              </> : <div className="open-project-connect">
+                <div className="open-project-connect-mark" aria-hidden="true">GH</div>
+                <strong>Connect your project repository</strong>
+                <p>Connect GitHub to browse every FluxLab project and its version history from here.</p>
+                <button type="button" className="primary-btn" onClick={showGitHubConnectionSettings}>Connect to GitHub</button>
+              </div>}
+              {projectLibraryError && <div className="settings-notice error" role="alert">{projectLibraryError}</div>}
+            </section>
+
+            <section className="open-project-source computer-source" aria-labelledby="computer-project-title">
+              <div className="open-project-source-head">
+                <div>
+                  <span className="open-project-source-kicker">Portable file</span>
+                  <h3 id="computer-project-title">This computer</h3>
+                </div>
+                <span className="open-project-json-badge">JSON</span>
+              </div>
+              <p className="open-project-source-copy">Open a downloaded or shared FluxLab project file. Versions 1–7 are migrated automatically.</p>
+              <button
+                type="button"
+                className="secondary-btn open-project-file-button"
+                disabled={projectLibraryBusy}
+                onClick={() => {
+                  setOpenProjectError("");
+                  fileInput.current?.click();
+                }}
+              >Choose project file…</button>
+              <small className="open-project-file-note">Opening a project replaces unsaved changes in the current workspace.</small>
+              {openProjectError && <div className="settings-notice error" role="alert">{openProjectError}</div>}
+            </section>
+          </div>
+        </section>
+      </div>}
+
+      {newProjectDialogOpen && <div
+        className="save-project-backdrop"
+        onMouseDown={(event) => { if (event.target === event.currentTarget) setNewProjectDialogOpen(false); }}
+      >
+        <section
+          className="save-project-dialog new-project-dialog"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="new-project-title"
+          aria-describedby="new-project-description"
+          onKeyDown={(event) => { if (event.key === "Escape") setNewProjectDialogOpen(false); }}
+        >
+          <div className="save-project-eyebrow">New workspace</div>
+          <h2 id="new-project-title">Start a new project?</h2>
+          <p id="new-project-description">The current workspace will be replaced by FluxLab&apos;s default scene. Unsaved changes in this workspace will be discarded.</p>
+          <div className="new-project-safety-note">
+            Saved JSON files and GitHub version history will not be deleted or changed.
+          </div>
+          <div className="save-project-actions">
+            <button ref={newProjectCancelButton} type="button" className="secondary-btn" onClick={() => setNewProjectDialogOpen(false)}>Cancel</button>
+            <button type="button" className="new-project-confirm-button" onClick={confirmNewProject}>Create new project</button>
+          </div>
+        </section>
+      </div>}
 
       {saveDialogOpen && <div
         className="save-project-backdrop"
         onMouseDown={(event) => { if (event.target === event.currentTarget) setSaveDialogOpen(false); }}
       >
         <form
+          ref={saveProjectForm}
           className="save-project-dialog"
           role="dialog"
           aria-modal="true"
           aria-labelledby="save-project-title"
           onSubmit={saveNamedProject}
-          onKeyDown={(event) => { if (event.key === "Escape") setSaveDialogOpen(false); }}
+          onKeyDown={(event) => { if (event.key === "Escape" && !saveProjectBusy) setSaveDialogOpen(false); }}
         >
           <div className="save-project-eyebrow">FluxLab project</div>
           <h2 id="save-project-title">Name and save this project</h2>
-          <p>The name appears in the workspace header and is stored in the project file.</p>
+          <p>{projectLibraryStatus.connected
+            ? `This creates a version in ${projectLibraryStatus.repository} and synchronizes it to GitHub.`
+            : "This downloads a portable JSON project. Connect GitHub in Settings to save without creating repeated downloads."}</p>
           <label htmlFor="save-project-name">Project name</label>
           <input
             ref={saveNameInput}
             id="save-project-name"
             aria-label="Project name"
             maxLength={80}
+            disabled={saveProjectBusy}
             value={saveNameDraft}
             onChange={(event) => setSaveNameDraft(event.target.value)}
           />
+          {saveProjectError && <div className="settings-notice error" role="alert">{saveProjectError}</div>}
           <div className="save-project-actions">
-            <button type="button" className="secondary-btn" onClick={() => setSaveDialogOpen(false)}>Cancel</button>
-            <button type="submit" className="primary-btn">Save project</button>
+            <button type="button" className="secondary-btn" disabled={saveProjectBusy} onClick={() => setSaveDialogOpen(false)}>Cancel</button>
+            <button type="submit" className="primary-btn" disabled={saveProjectBusy}>{saveProjectBusy
+              ? "Saving…"
+              : projectLibraryStatus.connected ? "Save version" : "Download project"}</button>
           </div>
         </form>
+      </div>}
+
+      {addObjectMenuOpen && <div
+        className="save-project-backdrop"
+        onMouseDown={(event) => { if (event.target === event.currentTarget) setAddObjectMenuOpen(false); }}
+      >
+        <section
+          className="add-object-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="add-object-title"
+          aria-describedby="add-object-description"
+          onKeyDown={(event) => { if (event.key === "Escape") setAddObjectMenuOpen(false); }}
+        >
+          <div className="add-object-dialog-head">
+            <div>
+              <div className="save-project-eyebrow">Scene objects</div>
+              <h2 id="add-object-title">Add an object</h2>
+            </div>
+            <button type="button" className="icon-btn" aria-label="Close add object menu" onClick={() => setAddObjectMenuOpen(false)}>Close</button>
+          </div>
+          <div className="add-object-dialog-copy">
+            <p id="add-object-description">Choose the object type to place in the FluxLab scene.</p>
+            <kbd>{formatKeybind(keybinds.addObject)}</kbd>
+          </div>
+          <div className="add-object-options">
+            {ADD_OBJECT_OPTIONS.map((option, index) => <button
+              ref={index === 0 ? firstAddObjectButton : undefined}
+              type="button"
+              className="add-object-option"
+              key={option.kind}
+              onClick={() => addObjectFromMenu(option.kind)}
+            >
+              <span className={`add-object-option-mark ${option.kind}`} aria-hidden="true">{option.mark}</span>
+              <span className="add-object-option-copy">
+                <strong>{option.title}</strong>
+                <small>{option.description}</small>
+              </span>
+              <span className="add-object-option-arrow" aria-hidden="true">→</span>
+            </button>)}
+          </div>
+          <p className="add-object-dialog-note">The new object is selected immediately so its dimensions, material, sensor model, and transforms can be edited in the inspector.</p>
+        </section>
       </div>}
 
       <div className="workspace">
@@ -1744,12 +2705,6 @@ export default function Simulator() {
                 <span className="visible-dot" />
               </button>;
             })}
-            <div className="add-row scene-add-row" style={{ marginTop: 9 }}>
-              <button className="secondary-btn" onClick={() => addMagnet("cylinder")}>+ Cylinder</button>
-              <button className="secondary-btn" onClick={() => addMagnet("cuboid")}>+ Cuboid</button>
-              <button className="secondary-btn" onClick={addSoftBody}>+ Soft plate</button>
-              <button className="secondary-btn" onClick={addSensor}>+ Sensor</button>
-            </div>
           </section>
 
           <section className="side-section motion-panel">
@@ -1866,26 +2821,6 @@ export default function Simulator() {
           )}
 
           <section className="side-section">
-            <div className="section-title" style={{ marginBottom: 10 }}>Visualization</div>
-            <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
-              <input type="checkbox" checked={showLines} onChange={(e) => { invalidateMotionRun(); setShowLines(e.target.checked); }} />
-              <span><div className="object-name">Field lines</div><div className="object-meta">Trace the combined vector field</div></span>
-            </label>
-            <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
-              <input type="checkbox" checked={showArrows} onChange={(e) => setShowArrows(e.target.checked)} />
-              <span><div className="object-name">Vector plane</div><div className="object-meta">Direction and relative strength</div></span>
-            </label>
-            {softBodies.length > 0 && <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
-              <input type="checkbox" checked={showMeshDebug} onChange={(event) => setShowMeshDebug(event.target.checked)} />
-              <span><div className="object-name">Debug material mesh</div><div className="object-meta">Show the solved cuboid cell boundaries</div></span>
-            </label>}
-            <div className="field-row" style={{ marginTop: 10 }}>
-              <div className="field"><label>Plane</label><select value={plane} onChange={(e) => { invalidateMotionRun(); setPlane(e.target.value as typeof plane); }}><option value="xy">XY</option><option value="xz">XZ</option><option value="yz">YZ</option></select></div>
-              <div className="field" style={{ gridColumn: "span 2" }}><label>Offset (mm)</label><input type="number" step=".5" value={planeOffset} onChange={(e) => { invalidateMotionRun(); setPlaneOffset(Number(e.target.value)); }} /></div>
-            </div>
-          </section>
-
-          <section className="side-section">
             <div className="section-head"><span className="section-title">Material solver</span><span className={`material-quality ${materialQuality}`}>{materialQuality}</span></div>
             {softBodies.length === 0 ? (
               <p className="hint">Add a soft plate to enable the linear material-response solver.</p>
@@ -1912,14 +2847,14 @@ export default function Simulator() {
         <section className="center">
           <div className="viewport">
             <div className="canvas-wrap">
-              <MagneticScene magnets={sceneMagnets} softBodies={sceneSoftBodies} sensors={sceneSensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateViewportMagnetTransform(id, { position })} onMagnetRotate={(id, rotation) => updateViewportMagnetTransform(id, { rotation })} onSoftBodyMove={(id, position) => updateViewportSoftBodyTransform(id, { position })} onSoftBodyRotate={(id, rotation) => updateViewportSoftBodyTransform(id, { rotation })} onSensorMove={(id, position) => updateViewportSensorTransform(id, { position })} onSensorRotate={(id, rotation) => updateViewportSensorTransform(id, { rotation })} transformMode={transformMode} transformLocked={transformEditingLocked} translationSnapMm={translationSnapMm} showArrows={showArrows} showLines={showLines} showMeshDebug={showMeshDebug} />
+              <MagneticScene magnets={sceneMagnets} softBodies={sceneSoftBodies} sensors={sceneSensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateViewportMagnetTransform(id, { position })} onMagnetRotate={(id, rotation) => updateViewportMagnetTransform(id, { rotation })} onSoftBodyMove={(id, position) => updateViewportSoftBodyTransform(id, { position })} onSoftBodyRotate={(id, rotation) => updateViewportSoftBodyTransform(id, { rotation })} onSensorMove={(id, position) => updateViewportSensorTransform(id, { position })} onSensorRotate={(id, rotation) => updateViewportSensorTransform(id, { rotation })} transformMode={transformMode} transformLocked={transformEditingLocked} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showArrows={showArrows} showLines={showLines} showMeshDebug={showMeshDebug} showSensitiveAxes={showSensitiveAxes} theme={theme} />
             </div>
             <div className="view-toolbar">
               <button disabled={transformEditingLocked} className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
               <button disabled={transformEditingLocked} className={transformMode === "rotate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("rotate")}>Rotate</button>
               {motionFrames && <span className="motion-viewport-frame">Frame {motionFrame} / {motionSteps}</span>}
             </div>
-            <div className="viewport-settings">
+            <div className="endpoint-viewport-settings">
               <div className="endpoint-toolbar" role="group" aria-label="Motion transform view">
                 <span className="snap-label">Motion pose</span>
                 <div className="endpoint-toggle">
@@ -1927,24 +2862,8 @@ export default function Simulator() {
                   <button className={motionEndpoint === "end" && !motionFrames ? "active" : ""} aria-pressed={motionEndpoint === "end" && !motionFrames} disabled={motionPreparing} onClick={() => showMotionEndpoint("end")}>End</button>
                 </div>
               </div>
-              <div className="snap-toolbar">
-                <span className="snap-label">Move step</span>
-                <div className="field-unit">
-                  <EditableNumberInput
-                    ariaLabel="Move drag increment"
-                    disabled={transformEditingLocked}
-                    min={0.01}
-                    max={100}
-                    normalize={normalizeTranslationSnapMm}
-                    precision={2}
-                    step={0.1}
-                    value={translationSnapMm}
-                    onCommit={setTranslationSnapMm}
-                  />
-                  <span>mm</span>
-                </div>
-              </div>
             </div>
+            {shortcutStatus && <div className="shortcut-toast" role="status" aria-live="polite">{shortcutStatus}</div>}
             {error && <div className="error-banner">{error}</div>}
             <div className="legend">
               <span className="legend-item"><i className="swatch" style={{ background: "var(--north)" }} /> North face</span>
@@ -2111,8 +3030,275 @@ export default function Simulator() {
           </div>
         </section>
 
-        <aside className="sidebar right">
-          {selected ? (
+        <aside className={`sidebar right ${settingsOpen ? "settings-sidebar" : ""}`}>
+          {settingsOpen ? (
+            <>
+              <section className="side-section settings-intro">
+                <div className="section-head">
+                  <span className="section-title">Settings</span>
+                  <button className="icon-btn" onClick={closeSettings}>Close settings</button>
+                </div>
+                <h2>FluxLab settings</h2>
+                <p className="hint">Configure the interface, viewport, keyboard shortcuts, and GitHub-backed project history.</p>
+                <div className="settings-tabs" role="tablist" aria-label="FluxLab settings sections">
+                  <button role="tab" aria-selected={settingsTab === "general"} className={settingsTab === "general" ? "active" : ""} onClick={() => chooseSettingsTab("general")}>General</button>
+                  <button role="tab" aria-selected={settingsTab === "viewport"} className={settingsTab === "viewport" ? "active" : ""} onClick={() => chooseSettingsTab("viewport")}>Viewport</button>
+                  <button role="tab" aria-selected={settingsTab === "keybinds"} className={settingsTab === "keybinds" ? "active" : ""} onClick={() => chooseSettingsTab("keybinds")}>Keybinds</button>
+                  <button role="tab" aria-selected={settingsTab === "history"} className={settingsTab === "history" ? "active" : ""} onClick={() => chooseSettingsTab("history")}>Version history</button>
+                </div>
+              </section>
+              {settingsTab === "general" ? <>
+                <section className="side-section theme-settings-section">
+                  <div className="section-head">
+                    <span className="section-title">Themes</span>
+                    <span className="settings-section-tag">Appearance</span>
+                  </div>
+                  <p className="hint">Choose the FluxLab appearance for this browser. Theme selection is separate from project files.</p>
+                  <div className="theme-options" role="group" aria-label="FluxLab theme">
+                    {(["light", "dark"] as const).map((option) => <button
+                      type="button"
+                      className={`theme-option ${theme === option ? "active" : ""}`}
+                      aria-pressed={theme === option}
+                      key={option}
+                      onClick={() => chooseTheme(option)}
+                    >
+                      <span className={`theme-preview ${option}`} aria-hidden="true">
+                        <i className="theme-preview-sidebar" />
+                        <i className="theme-preview-canvas" />
+                        <i className="theme-preview-panel" />
+                      </span>
+                      <span className="theme-option-copy">
+                        <strong>{option === "light" ? "Light" : "Dark"}</strong>
+                        <small>{option === "light" ? "Default" : "Low-light interface"}</small>
+                      </span>
+                      <span className="theme-option-check" aria-hidden="true">{theme === option ? "✓" : ""}</span>
+                    </button>)}
+                  </div>
+                </section>
+                <section className="side-section">
+                  <div className="section-head">
+                    <span className="section-title">GitHub project library</span>
+                    <span className={`connection-state ${projectLibraryStatus.connected ? "connected" : ""}`}>{projectLibraryStatus.connected ? "Connected" : "Not connected"}</span>
+                  </div>
+                  {projectLibraryStatus.connected ? <div className="github-connection-card">
+                    <div className="github-repository-row">
+                      <span className="github-mark" aria-hidden="true">GH</span>
+                      <div>
+                        <a href={projectLibraryStatus.repository_url ?? undefined} target="_blank" rel="noreferrer">{projectLibraryStatus.repository}</a>
+                        <p>{projectLibraryStatus.github_login ? `Signed in as ${projectLibraryStatus.github_login}` : "GitHub CLI connected"} · {projectLibraryStatus.branch}</p>
+                      </div>
+                    </div>
+                    <div className="sync-summary">
+                      <span><b>{projectLibraryStatus.ahead}</b> to push</span>
+                      <span><b>{projectLibraryStatus.behind}</b> behind</span>
+                    </div>
+                    <p className="hint">Save project creates a deduplicated Git commit for this project and attempts to push it. Every FluxLab project is stored in this one repository.</p>
+                    <div className="settings-action-row">
+                      <button className="primary-btn" disabled={projectLibraryBusy || projectLibraryStatus.ahead === 0} onClick={pushGitHubProjectLibrary}>Push now</button>
+                      <button className="secondary-btn" disabled={projectLibraryBusy} onClick={syncGitHubProjectLibrary}>Sync</button>
+                      <button className="secondary-btn" disabled={projectLibraryBusy} onClick={exportCurrentProject}>Export JSON</button>
+                    </div>
+                    <button className="settings-text-button danger-btn" disabled={projectLibraryBusy} onClick={disconnectGitHubProjectLibrary}>Disconnect GitHub</button>
+                  </div> : <form className="github-connect-form" onSubmit={connectGitHubProjectLibrary}>
+                    <p className="hint">Connect one private GitHub repository that will contain every FluxLab project. FluxLab uses the account already signed into GitHub CLI; credentials never enter the browser.</p>
+                    <div className="field">
+                      <label htmlFor="github-repository">Repository</label>
+                      <input id="github-repository" aria-label="GitHub repository" placeholder="owner/FluxLab-Projects" value={repositoryDraft} onChange={(event) => setRepositoryDraft(event.target.value)} disabled={projectLibraryBusy} />
+                    </div>
+                    <label className="settings-check-row">
+                      <input type="checkbox" checked={createRepositoryIfMissing} onChange={(event) => setCreateRepositoryIfMissing(event.target.checked)} disabled={projectLibraryBusy} />
+                      <span>Create it as a private repository if it does not exist</span>
+                    </label>
+                    <button className="primary-btn connect-github-button" type="submit" disabled={projectLibraryBusy || repositoryDraft.trim().length < 3}>{projectLibraryBusy ? "Connecting…" : "Connect to GitHub"}</button>
+                    {!projectLibraryStatus.authenticated && <p className="hint">GitHub CLI is not signed in. Run <code>gh auth login</code> on this desktop before connecting.</p>}
+                  </form>}
+                  {projectLibraryError && <div className="settings-notice error" role="alert">{projectLibraryError}</div>}
+                  {projectLibraryMessage && <div className="settings-notice success" role="status">{projectLibraryMessage}</div>}
+                </section>
+                <section className="side-section">
+                  <div className="section-title" style={{ marginBottom: 8 }}>Storage behavior</div>
+                  <p className="hint">The repository clone lives in FluxLab’s private application folder. Disconnecting does not delete the local clone or the GitHub repository. Calculated motion-frame caches are never committed.</p>
+                </section>
+              </> : settingsTab === "viewport" ? <div className="viewport-settings-panel" role="tabpanel">
+                <section className="side-section viewport-settings-section">
+                  <div className="section-head">
+                    <span className="section-title">Viewport settings</span>
+                    <span className="settings-section-tag">Movement</span>
+                  </div>
+                  <p className="hint">Control how scene objects move when you drag the red, green, or blue viewport gizmos.</p>
+                  <div className="viewport-setting-card">
+                    <div className="viewport-setting-copy">
+                      <strong>Move step</strong>
+                      <p>Positions snap to this increment along every axis. Smaller values allow finer placement.</p>
+                    </div>
+                    <div className="field viewport-step-field">
+                      <label>Translation increment</label>
+                      <div className="field-unit">
+                        <EditableNumberInput
+                          ariaLabel="Move drag increment"
+                          disabled={transformEditingLocked}
+                          min={0.01}
+                          max={100}
+                          normalize={normalizeTranslationSnapMm}
+                          precision={2}
+                          step={0.1}
+                          value={translationSnapMm}
+                          onCommit={setTranslationSnapMm}
+                        />
+                        <span>mm</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="viewport-setting-card">
+                    <div className="viewport-setting-copy">
+                      <strong>Rotate step</strong>
+                      <p>Rotations snap to this angular increment around every gizmo axis.</p>
+                    </div>
+                    <div className="field viewport-step-field">
+                      <label>Rotation increment</label>
+                      <div className="field-unit">
+                        <EditableNumberInput
+                          ariaLabel="Rotate drag increment"
+                          disabled={transformEditingLocked}
+                          min={0.1}
+                          max={180}
+                          normalize={normalizeRotationSnapDeg}
+                          precision={1}
+                          step={1}
+                          value={rotationSnapDeg}
+                          onCommit={setRotationSnapDeg}
+                        />
+                        <span>°</span>
+                      </div>
+                    </div>
+                  </div>
+                  {transformEditingLocked && <p className="hint viewport-setting-lock-note">Finish preparing or playing the motion simulation before changing transform steps.</p>}
+                  <p className="hint viewport-setting-persistence">Move and Rotate step values are saved with the current FluxLab project.</p>
+                </section>
+
+                <section className="side-section viewport-visualization-section">
+                  <div className="section-head">
+                    <span className="section-title">Visualization</span>
+                    <span className="settings-section-tag">Field display</span>
+                  </div>
+                  <p className="hint">Choose which calculated field guides and sensor-orientation guides appear in the 3D scene.</p>
+                  <div className="viewport-visualization-options">
+                    <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
+                      <input type="checkbox" checked={showLines} onChange={(event) => { invalidateMotionRun(); setShowLines(event.target.checked); }} />
+                      <span><div className="object-name">Field lines</div><div className="object-meta">Trace the combined vector field</div></span>
+                    </label>
+                    <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
+                      <input type="checkbox" checked={showArrows} onChange={(event) => setShowArrows(event.target.checked)} />
+                      <span><div className="object-name">Vector plane</div><div className="object-meta">Direction and relative strength</div></span>
+                    </label>
+                    <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
+                      <input type="checkbox" checked={showSensitiveAxes} onChange={(event) => setShowSensitiveAxes(event.target.checked)} />
+                      <span><div className="object-name">Sensor sensitive axes</div><div className="object-meta">Two-ended local axes at each sensing site Â· X red, Y green, Z blue</div></span>
+                    </label>
+                    {softBodies.length > 0 && <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
+                      <input type="checkbox" checked={showMeshDebug} onChange={(event) => setShowMeshDebug(event.target.checked)} />
+                      <span><div className="object-name">Debug material mesh</div><div className="object-meta">Show the solved cuboid cell boundaries</div></span>
+                    </label>}
+                  </div>
+                  <div className="field-row viewport-plane-fields">
+                    <div className="field"><label>Plane</label><select value={plane} onChange={(event) => { invalidateMotionRun(); setPlane(event.target.value as typeof plane); }}><option value="xy">XY</option><option value="xz">XZ</option><option value="yz">YZ</option></select></div>
+                    <div className="field" style={{ gridColumn: "span 2" }}><label>Offset (mm)</label><input type="number" step=".5" value={planeOffset} onChange={(event) => { invalidateMotionRun(); setPlaneOffset(Number(event.target.value)); }} /></div>
+                  </div>
+                </section>
+              </div> : settingsTab === "keybinds" ? <section className="side-section keybind-settings-section" role="tabpanel">
+                <div className="section-head">
+                  <span className="section-title">Keybinds</span>
+                  <span className="settings-section-tag">Scene</span>
+                </div>
+                <p className="hint">Choose shortcuts for common scene actions. Click a shortcut, then press the replacement key combination.</p>
+                <div className="keybind-list">
+                  {([
+                    { action: "copy", label: "Copy object", description: "Copies the selected magnet, soft plate, or sensor and its motion target." },
+                    { action: "paste", label: "Paste object", description: "Creates a new object and offsets its start and end positions by 2 mm on X." },
+                    { action: "addObject", label: "Add object", description: "Opens the scene-object picker for magnets, soft plates, and sensors." },
+                    { action: "deleteObject", label: "Delete object", description: "Deletes the selected magnet, soft plate, or sensor from the scene." },
+                    { action: "quickSave", label: "Quick save", description: "Saves immediately, or opens the naming dialog for an unsaved project." },
+                  ] as const).map(({ action, label, description }) => <div className="keybind-row" key={action}>
+                    <div className="keybind-copy">
+                      <strong>{label}</strong>
+                      <p>{description}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className={`keybind-capture-button ${recordingKeybind === action ? "recording" : ""}`}
+                      aria-label={`${recordingKeybind === action ? "Cancel changing" : "Change"} ${label.toLowerCase()} shortcut`}
+                      aria-pressed={recordingKeybind === action}
+                      onClick={() => {
+                        setRecordingKeybind((current) => current === action ? null : action);
+                        setKeybindError("");
+                      }}
+                    >{recordingKeybind === action ? "Press shortcut…" : formatKeybind(keybinds[action])}</button>
+                  </div>)}
+                </div>
+                {keybindError && <div className="settings-notice error keybind-error" role="alert">{keybindError}</div>}
+                <button
+                  type="button"
+                  className="secondary-btn keybind-reset"
+                  onClick={() => {
+                    setKeybinds(cloneDefaultKeybinds());
+                    setRecordingKeybind(null);
+                    setKeybindError("");
+                    announceShortcut("Scene shortcuts reset");
+                  }}
+                >Reset scene shortcut defaults</button>
+                <p className="hint keybind-note">Keybinds are saved for this browser, not inside project files. Object shortcuts are ignored while you type in a text box, number field, or menu; Quick save remains available while editing. Paste is disabled while prepared motion frames are active; choose Start or End to clear them.</p>
+              </section> : <section className="side-section version-history-section" role="tabpanel">
+                <div className="section-head">
+                  <span className="section-title">{projectName}</span>
+                  {projectLibraryStatus.connected && <button className="icon-btn" onClick={exportCurrentProject}>Export</button>}
+                </div>
+                {projectLibraryStatus.connected && libraryProjects.length > 0 && <div className="library-project-picker">
+                  <div className="library-project-picker-title"><span>Projects in repository</span><b>{libraryProjects.length}</b></div>
+                  <div className="library-project-list">
+                    {libraryProjects.map((item) => <button
+                      type="button"
+                      className={item.project_id === projectId ? "active" : ""}
+                      key={item.project_id}
+                      disabled={projectLibraryBusy}
+                      onClick={() => openGitHubLibraryProject(item)}
+                    >
+                      <span>{item.name}</span>
+                      <small>{item.project_id === projectId ? "Open" : item.saved_at ? new Date(item.saved_at).toLocaleDateString() : "Saved project"}</small>
+                    </button>)}
+                  </div>
+                </div>}
+                {!projectLibraryStatus.connected ? <div className="settings-placeholder">
+                  <span className="settings-placeholder-mark" aria-hidden="true">↺</span>
+                  <strong>Connect GitHub first</strong>
+                  <p>Version history is stored as commits in your shared FluxLab projects repository.</p>
+                  <button className="primary-btn" onClick={() => chooseSettingsTab("general")}>Open connection settings</button>
+                </div> : projectLibraryBusy && projectVersions.length === 0 ? <div className="history-loading">Loading project history…</div>
+                  : projectVersions.length === 0 ? <div className="settings-placeholder">
+                    <span className="settings-placeholder-mark" aria-hidden="true">＋</span>
+                    <strong>No saved versions</strong>
+                    <p>Close Settings and use Save project to create the first GitHub checkpoint for this project.</p>
+                  </div> : <div className="version-list" role="region" aria-label="Project versions" tabIndex={0}>
+                    {projectVersionRows.map(({ version, isLatest, isLoaded, canRestore, restoreLabel }) => <article className={`version-entry ${isLatest ? "latest" : ""} ${isLoaded ? "loaded" : ""}`} key={version.commit}>
+                      <span className="version-node" aria-hidden="true" />
+                      <div className="version-copy">
+                        <strong>{version.message}</strong>
+                        <time dateTime={version.created_at}>{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(version.created_at))}</time>
+                        <code>{version.commit.slice(0, 8)}</code>
+                      </div>
+                      <div className="version-entry-actions">
+                        {isLatest && <span className="current-version-label">Latest</span>}
+                        {isLoaded
+                          ? <span className="loaded-version-label">Loaded</span>
+                          : canRestore && <button className="secondary-btn" disabled={projectLibraryBusy} onClick={() => restoreGitHubProjectVersion(version)}>{restoreLabel}</button>}
+                      </div>
+                    </article>)}
+                  </div>}
+                {projectLibraryError && <div className="settings-notice error" role="alert">{projectLibraryError}</div>}
+                {projectLibraryMessage && <div className="settings-notice success" role="status">{projectLibraryMessage}</div>}
+                {projectLibraryStatus.connected && <p className="history-safety-note">Restoring loads an older snapshot into the workspace. It does not delete later Git commits; saving afterward creates a new checkpoint.</p>}
+              </section>}
+            </>
+          ) : selected ? (
             <>
               <section className="side-section">
                 <div className="section-head"><span className="section-title">Magnet inspector</span><button className="icon-btn" onClick={duplicate}>Duplicate</button></div>
@@ -2287,7 +3473,8 @@ export default function Simulator() {
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 10 }}>Sensor model</div>
                 <div className="field" style={{ marginBottom: 9 }}><label>Name</label><input value={selectedSensor.name} onChange={(e) => updateSensor(selectedSensor.id, { name: e.target.value })} /></div>
-                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => { const model = e.target.value as SensorModelId; updateSensor(selectedSensor.id, { model, hallRange: defaultHallRange(model), hallRanges: model === "tmag5170-a1" ? [50, 50, 50] : undefined, supplyVoltage: normalizeDrv5055Supply(selectedSensor.supplyVoltage) }); }}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
+                <div className="field"><label>Datasheet part</label><select aria-label="Datasheet part" value={selectedSensor.model} onChange={(e) => { const model = e.target.value as SensorModelId; updateSensor(selectedSensor.id, { model, packageVariant: defaultSensorPackageVariant(model), hallRange: defaultHallRange(model), hallRanges: model === "tmag5170-a1" ? [50, 50, 50] : undefined, supplyVoltage: normalizeDrv5055Supply(selectedSensor.supplyVoltage) }); }}>{Object.entries(SENSOR_MODELS).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}</select></div>
+                {SENSOR_MODELS[selectedSensor.model].packageVariants && <div className="field" style={{ marginTop: 10 }}><label>Package variant</label><select aria-label="Package variant" value={selectedSensor.packageVariant ?? defaultSensorPackageVariant(selectedSensor.model)} onChange={(e) => updateSensor(selectedSensor.id, { packageVariant: e.target.value as SensorPackageVariantId })}>{SENSOR_MODELS[selectedSensor.model].packageVariants?.map((variant) => <option key={variant.id} value={variant.id}>{variant.label}</option>)}</select></div>}
                 <div style={{ marginTop: 10 }}><div className="object-name">{sensorModel.technology}</div><div className="object-meta" style={{ marginTop: 4 }}>{sensorModel.detail}</div></div>
                 {selectedSensor.model === "tmag5170-a1" && <div style={{ marginTop: 10 }}>
                   <label className="field-label">Per-axis magnetic range</label>
@@ -2323,7 +3510,17 @@ export default function Simulator() {
               </section>}
               <section className="side-section">
                 <div className="section-title" style={{ marginBottom: 8 }}>Mechanical model</div>
-                <div className="mechanical-grid"><span>Package</span><b>{sensorModel.packageName}</b><span>Body</span><b>{sensorModel.bodyMm.join(" × ")} mm</b><span>{sensorModel.packageStyle === "no-lead" ? "Pad span" : "Lead span"}</span><b>{sensorModel.leadSpanMm} mm</b><span>Active site{sensorModel.sensingOffsetsMm ? "s" : " offset"}</span><b>{sensorModel.sensingOffsetsMm ? `${sensorModel.sensingOffsetsMm.length} sites` : `${sensorModel.sensingOffsetMm.map((value) => round(value, 2)).join(", ")} mm`}</b></div>
+                <div className="mechanical-grid">
+                  <span>Package</span><b>{sensorModel.packageName}</b>
+                  <span>Body</span><b>{sensorModel.bodyMm.join(" × ")} mm</b>
+                  {sensorModel.leadLayout === "single-row" ? <>
+                    <span>Lead pitch</span><b>{sensorModel.leadPitchMm} mm</b>
+                    <span>Supplied leads</span><b>{sensorModel.leadLengthRangeMm?.join("–")} mm</b>
+                  </> : <>
+                    <span>{sensorModel.packageStyle === "no-lead" ? "Pad span" : "Lead span"}</span><b>{sensorModel.leadSpanMm} mm</b>
+                  </>}
+                  <span>Active site{sensorModel.sensingOffsetsMm ? "s" : " offset"}</span><b>{sensorModel.sensingOffsetsMm ? `${sensorModel.sensingOffsetsMm.length} sites` : `${sensorModel.sensingOffsetMm.map((value) => round(value, 3)).join(", ")} mm`}</b>
+                </div>
                 <p className="hint">{sensorModel.mechanicalNote}</p>
               </section>
               <section className="side-section">

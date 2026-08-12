@@ -13,8 +13,10 @@ export type BenchmarkWorkspaceSnapshot = {
   showLines: boolean;
   showArrows: boolean;
   showMeshDebug: boolean;
+  showSensitiveAxes: boolean;
   transformMode: "translate" | "rotate";
   translationSnapMm: number;
+  rotationSnapDeg: number;
   motionEndpoint: "start" | "end";
   motionTargets: SceneTransforms;
   motionSteps: number;

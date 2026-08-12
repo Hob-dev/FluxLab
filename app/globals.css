@@ -317,6 +317,20 @@ button { cursor: pointer; }
 .motion-progress { height: 4px; margin: -3px 0 8px; overflow: hidden; border-radius: 999px; background: var(--surface-neutral); }
 .motion-progress i { display: block; height: 100%; border-radius: inherit; background: var(--green); transition: width .15s ease; }
 .refine-motion-btn, .refine-current-btn { width: 100%; margin-top: 7px; }
+.field-lines-updating {
+  position: absolute;
+  left: 50%;
+  top: 58px;
+  z-index: 8;
+  transform: translateX(-50%);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--panel) 90%, transparent);
+  color: var(--text-muted);
+  padding: 5px 10px;
+  font-size: 11px;
+  pointer-events: none;
+}
 .motion-step-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 7px; }
 .motion-step-actions button { padding: 6px 4px; font-size: 10px; }
 .motion-panel .hint { margin: 8px 0 0; font-size: 9px; }

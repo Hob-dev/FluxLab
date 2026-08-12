@@ -9,6 +9,7 @@ export type ProjectLibraryStatus = {
   branch: string | null;
   ahead: number;
   behind: number;
+  auth_checked?: boolean;
   error?: string;
 };
 
@@ -38,8 +39,8 @@ const responseJson = async <T>(response: Response): Promise<T> => {
   return payload as T;
 };
 
-export const getProjectLibraryStatus = async (api: string) => responseJson<ProjectLibraryStatus>(
-  await fetch(`${api}/api/project-library/status`),
+export const getProjectLibraryStatus = async (api: string, detail: "local" | "full" = "full") => responseJson<ProjectLibraryStatus>(
+  await fetch(`${api}/api/project-library/status?mode=${detail}`),
 );
 
 export const connectProjectLibrary = async (

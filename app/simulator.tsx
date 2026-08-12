@@ -3,7 +3,7 @@
 import { Canvas } from "@react-three/fiber";
 import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei";
 import * as THREE from "three";
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, memo, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   calculateCt130,
   calculateDrv5055,
@@ -132,11 +132,19 @@ import type { KeybindSettings, ShortcutAction } from "./keyboard-shortcuts";
 import { buildProjectVersionRows } from "./project-version-history";
 import { cloneSceneClipboard, pasteSceneClipboard } from "./scene-clipboard";
 import type { SceneClipboard } from "./scene-clipboard";
+import { fieldArrowTransform } from "./field-arrows";
+import {
+  DEFAULT_PERFORMANCE_SETTINGS,
+  readPerformanceSettings,
+  writePerformanceSettings,
+} from "./performance-settings";
 
 type PlaneData = { points: Vec3[]; vectors: Vec3[]; magnitudes: number[] };
 type FluxLabTheme = "light" | "dark";
 type SettingsTab = "general" | "viewport" | "keybinds" | "history";
 type AddObjectKind = "cylinder" | "cuboid" | "soft-body" | "sensor";
+type SimulationPurpose = "live" | "motion" | "refine" | "benchmark" | "validation";
+type SimulationRequestContext = { client_id: string; sequence: number; purpose: SimulationPurpose; run_id: string };
 type SensorField = {
   local: Vec3;
   global: Vec3;
@@ -166,8 +174,25 @@ type Simulation = {
     cache_hit: boolean;
     warnings: string[];
     engine: string;
+    timing_threads_bypassed?: boolean;
+  };
+  diagnostics?: {
+    stages_ms: Record<string, number>;
+    field_line_cache_hit: boolean;
+    request_purpose: string;
+    cache_policy: string;
   };
 };
+
+declare global {
+  interface Window {
+    __fluxlabViewportDiagnostics?: () => {
+      memory: { geometries: number; textures: number };
+      render: { calls: number; triangles: number; points: number; lines: number; frame: number };
+      programs: number;
+    };
+  }
+}
 
 type MotionFrame = {
   magnets: Magnet[];
@@ -222,8 +247,10 @@ async function requestSimulation({
   plane,
   planeOffset,
   showLines,
+  showArrows,
   quality,
   signal,
+  requestContext,
   useMechanicalSensorOffsets = true,
 }: {
   magnets: Magnet[];
@@ -232,8 +259,10 @@ async function requestSimulation({
   plane: "xy" | "xz" | "yz";
   planeOffset: number;
   showLines: boolean;
+  showArrows: boolean;
   quality: "preview" | "refined";
   signal?: AbortSignal;
+  requestContext?: SimulationRequestContext;
   useMechanicalSensorOffsets?: boolean;
 }) {
   const response = await fetch(`${API}/api/simulate`, {
@@ -256,7 +285,9 @@ async function requestSimulation({
       span: 28,
       resolution: 13,
       field_lines: showLines,
+      vector_plane: showArrows,
       material_quality: quality,
+      request_context: requestContext,
     }),
   });
   if (!response.ok) {
@@ -264,6 +295,15 @@ async function requestSimulation({
     throw new Error(detail || `Physics service returned ${response.status}`);
   }
   return response.json() as Promise<Simulation>;
+}
+
+async function cancelSimulationRun(clientId: string, runId: string) {
+  if (!clientId || !runId) return;
+  await fetch(`${API}/api/simulation-jobs/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_id: clientId, run_id: runId }),
+  }).catch(() => undefined);
 }
 
 const initialMagnets: Magnet[] = [
@@ -303,12 +343,13 @@ const rangeLabel = (range: [number, number], unit: string) => range[0] === range
   ? `${round(range[0], 1)} ${unit}`
   : `${round(range[0], 1)}–${round(range[1], 1)} ${unit}`;
 
-function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm, rotationSnapDeg }: {
+function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform, onDraggingChange, transformMode, translationSnapMm, rotationSnapDeg }: {
   magnet: Magnet;
   selected: boolean;
   transformEnabled: boolean;
   onSelect: () => void;
   onTransform: (position: Vec3, rotation: Vec3) => void;
+  onDraggingChange: (dragging: boolean) => void;
   transformMode: "translate" | "rotate";
   translationSnapMm: number;
   rotationSnapDeg: number;
@@ -362,6 +403,8 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
         size={1.05}
         translationSnap={translationSnapMm * scale}
         rotationSnap={THREE.MathUtils.degToRad(rotationSnapDeg)}
+        onMouseDown={() => onDraggingChange(true)}
+        onMouseUp={() => onDraggingChange(false)}
         onObjectChange={() => {
           const p = group.current?.position;
           const r = group.current?.rotation;
@@ -375,7 +418,7 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
   );
 }
 
-function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showMeshDebug, onSelect, onTransform, transformMode, translationSnapMm, rotationSnapDeg }: {
+function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showMeshDebug, onSelect, onTransform, onDraggingChange, transformMode, translationSnapMm, rotationSnapDeg }: {
   body: SoftMagneticBody;
   selected: boolean;
   transformEnabled: boolean;
@@ -383,6 +426,7 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
   showMeshDebug: boolean;
   onSelect: () => void;
   onTransform: (position: Vec3, rotation: Vec3) => void;
+  onDraggingChange: (dragging: boolean) => void;
   transformMode: "translate" | "rotate";
   translationSnapMm: number;
   rotationSnapDeg: number;
@@ -391,10 +435,12 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
   const scale = 0.001;
   const dimensions = body.dimensions.map((value) => value * scale) as Vec3;
   const rotation = body.rotation.map((value) => THREE.MathUtils.degToRad(value)) as Vec3;
+  const [dx, dy, dz] = dimensions;
+  const nx = meshDivisions?.[0];
+  const ny = meshDivisions?.[1];
+  const nz = meshDivisions?.[2];
   const debugGeometry = useMemo(() => {
-    if (!showMeshDebug || !meshDivisions) return null;
-    const [dx, dy, dz] = dimensions;
-    const [nx, ny, nz] = meshDivisions;
+    if (!showMeshDebug || nx === undefined || ny === undefined || nz === undefined) return null;
     const segments: number[] = [];
     const add = (from: Vec3, to: Vec3) => segments.push(...from, ...to);
     for (let iy = 0; iy <= ny; iy += 1) for (let iz = 0; iz <= nz; iz += 1) {
@@ -415,7 +461,16 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(segments, 3));
     return geometry;
-  }, [dimensions, meshDivisions, showMeshDebug]);
+  }, [dx, dy, dz, nx, ny, nz, showMeshDebug]);
+  useEffect(() => () => debugGeometry?.dispose(), [debugGeometry]);
+  const selectionGeometry = useMemo(() => {
+    if (!selected) return null;
+    const box = new THREE.BoxGeometry(dx, dy, dz);
+    const edges = new THREE.EdgesGeometry(box);
+    box.dispose();
+    return edges;
+  }, [selected, dx, dy, dz]);
+  useEffect(() => () => selectionGeometry?.dispose(), [selectionGeometry]);
   const content = (
     <group
       ref={group}
@@ -427,9 +482,8 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
         <boxGeometry args={dimensions} />
         <meshStandardMaterial color={selected ? "#667873" : "#7f8986"} metalness={0.48} roughness={0.46} />
       </mesh>
-      {selected && (
-        <lineSegments>
-          <edgesGeometry args={[new THREE.BoxGeometry(...dimensions)]} />
+      {selectionGeometry && (
+        <lineSegments geometry={selectionGeometry}>
           <lineBasicMaterial color="#167a5a" />
         </lineSegments>
       )}
@@ -447,6 +501,8 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
         size={1.05}
         translationSnap={translationSnapMm * scale}
         rotationSnap={THREE.MathUtils.degToRad(rotationSnapDeg)}
+        onMouseDown={() => onDraggingChange(true)}
+        onMouseUp={() => onDraggingChange(false)}
         onObjectChange={() => {
           const position = group.current?.position;
           const nextRotation = group.current?.rotation;
@@ -503,12 +559,13 @@ function SensitiveAxisGuide({ axis, origin, length }: {
   );
 }
 
-function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform, transformMode, translationSnapMm, rotationSnapDeg, showSensitiveAxes, theme }: {
+function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform, onDraggingChange, transformMode, translationSnapMm, rotationSnapDeg, showSensitiveAxes, theme }: {
   sensor: Sensor;
   selected: boolean;
   transformEnabled: boolean;
   onSelect: () => void;
   onTransform: (position: Vec3, rotation: Vec3) => void;
+  onDraggingChange: (dragging: boolean) => void;
   transformMode: "translate" | "rotate";
   translationSnapMm: number;
   rotationSnapDeg: number;
@@ -581,6 +638,8 @@ function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform
         size={1.05}
         translationSnap={translationSnapMm * scale}
         rotationSnap={THREE.MathUtils.degToRad(rotationSnapDeg)}
+        onMouseDown={() => onDraggingChange(true)}
+        onMouseUp={() => onDraggingChange(false)}
         onObjectChange={() => {
           const position = group.current?.position;
           const nextRotation = group.current?.rotation;
@@ -598,18 +657,56 @@ function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform
   );
 }
 
-function FieldArrow({ point, vector, max }: { point: Vec3; vector: Vec3; max: number }) {
-  const object = useMemo(() => {
-    const direction = new THREE.Vector3(...vector);
-    const strength = direction.length();
-    if (strength < 1e-9) direction.set(0, 1, 0); else direction.normalize();
-    const length = 0.00035 + 0.00135 * Math.min(1, strength / Math.max(max, 0.001));
-    return new THREE.ArrowHelper(direction, new THREE.Vector3(...point.map((v) => v / 1000) as Vec3), length, 0x167a5a, length * .28, length * .16);
-  }, [point, vector, max]);
-  return <primitive object={object} />;
+function FieldArrowBatch({ points, vectors, max }: { points: Vec3[]; vectors: Vec3[]; max: number }) {
+  const cones = useRef<THREE.InstancedMesh>(null);
+  const transforms = useMemo(
+    () => points.map((point, index) => fieldArrowTransform(point, vectors[index] ?? [0, 0, 0], max)),
+    [points, vectors, max],
+  );
+  const shaftGeometry = useMemo(() => {
+    const positions: number[] = [];
+    transforms.forEach(({ origin, direction, shaftLength }) => {
+      positions.push(...origin);
+      positions.push(
+        origin[0] + direction[0] * shaftLength,
+        origin[1] + direction[1] * shaftLength,
+        origin[2] + direction[2] * shaftLength,
+      );
+    });
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    return geometry;
+  }, [transforms]);
+  useEffect(() => () => shaftGeometry.dispose(), [shaftGeometry]);
+  useLayoutEffect(() => {
+    const mesh = cones.current;
+    if (!mesh) return;
+    const matrix = new THREE.Matrix4();
+    const quaternion = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    transforms.forEach(({ origin, direction, length, headLength, headWidth }, index) => {
+      const directionVector = new THREE.Vector3(...direction);
+      quaternion.setFromUnitVectors(up, directionVector);
+      matrix.compose(
+        new THREE.Vector3(...origin).addScaledVector(directionVector, length - headLength / 2),
+        quaternion,
+        new THREE.Vector3(headWidth, headLength, headWidth),
+      );
+      mesh.setMatrixAt(index, matrix);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+  }, [transforms]);
+  if (!transforms.length) return null;
+  return <>
+    <lineSegments geometry={shaftGeometry}><lineBasicMaterial color={0x167a5a} /></lineSegments>
+    <instancedMesh ref={cones} args={[undefined, undefined, transforms.length]}>
+      <coneGeometry args={[1, 1, 8]} />
+      <meshBasicMaterial color={0x167a5a} />
+    </instancedMesh>
+  </>;
 }
 
-function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onSensorMove, onSensorRotate, transformMode, transformLocked, translationSnapMm, rotationSnapDeg, showArrows, showLines, showMeshDebug, showSensitiveAxes, theme }: {
+const MagneticScene = memo(function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onSensorMove, onSensorRotate, onDraggingChange, transformMode, transformLocked, translationSnapMm, rotationSnapDeg, showArrows, showLines, fieldLinesStale, showMeshDebug, showSensitiveAxes, theme }: {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
   sensors: Sensor[];
@@ -622,12 +719,14 @@ function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, o
   onSoftBodyRotate: (id: string, rotation: Vec3) => void;
   onSensorMove: (id: string, position: Vec3) => void;
   onSensorRotate: (id: string, rotation: Vec3) => void;
+  onDraggingChange: (dragging: boolean) => void;
   transformMode: "translate" | "rotate";
   transformLocked: boolean;
   translationSnapMm: number;
   rotationSnapDeg: number;
   showArrows: boolean;
   showLines: boolean;
+  fieldLinesStale: boolean;
   showMeshDebug: boolean;
   showSensitiveAxes: boolean;
   theme: FluxLabTheme;
@@ -635,27 +734,39 @@ function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, o
   const max = simulation?.plane.magnitudes.reduce((a, b) => Math.max(a, b), 0) ?? 1;
   const dark = theme === "dark";
   return (
-    <Canvas camera={{ position: [0.024, 0.021, 0.025], fov: 43, near: 0.0001, far: 10 }} onPointerMissed={() => onSelect("")}>
+    <Canvas
+      frameloop="demand"
+      camera={{ position: [0.024, 0.021, 0.025], fov: 43, near: 0.0001, far: 10 }}
+      onPointerMissed={() => onSelect("")}
+      onCreated={({ gl }) => {
+        if (new URLSearchParams(window.location.search).get("fluxlabPerf") !== "1") return;
+        window.__fluxlabViewportDiagnostics = () => ({
+          memory: { ...gl.info.memory },
+          render: { ...gl.info.render },
+          programs: gl.info.programs?.length ?? 0,
+        });
+      }}
+    >
       <color attach="background" args={[dark ? "#0d1310" : "#e9e9e3"]} />
       <ambientLight intensity={dark ? 1.25 : 1.5} />
       <directionalLight position={[.02,.03,.04]} intensity={2.2} />
       <Grid args={[.04, .04]} cellSize={.001} sectionSize={.005} cellColor={dark ? "#26332d" : "#c7cbc5"} sectionColor={dark ? "#4b6057" : "#9ca69f"} fadeDistance={.065} infiniteGrid />
       <axesHelper args={[.014]} />
       {magnets.map((magnet) => (
-        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMagnetMove(magnet.id, position); if (transformMode === "rotate") onMagnetRotate(magnet.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
+        <PoleMagnet key={magnet.id} magnet={magnet} selected={selectedId === magnet.id} transformEnabled={!transformLocked} onSelect={() => onSelect(magnet.id)} onTransform={(position, rotation) => { onMagnetMove(magnet.id, position); if (transformMode === "rotate") onMagnetRotate(magnet.id, rotation); }} onDraggingChange={onDraggingChange} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
       ))}
       {softBodies.map((body) => (
-        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
+        <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} onDraggingChange={onDraggingChange} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
       ))}
-      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} transformEnabled={!transformLocked} onSelect={() => onSelect(sensor.id)} onTransform={(position, rotation) => { onSensorMove(sensor.id, position); if (transformMode === "rotate") onSensorRotate(sensor.id, rotation); }} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showSensitiveAxes={showSensitiveAxes} theme={theme} />)}
-      {showArrows && simulation?.plane.points.map((point, i) => <FieldArrow key={i} point={point} vector={simulation.plane.vectors[i]} max={max} />)}
+      {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} transformEnabled={!transformLocked} onSelect={() => onSelect(sensor.id)} onTransform={(position, rotation) => { onSensorMove(sensor.id, position); if (transformMode === "rotate") onSensorRotate(sensor.id, rotation); }} onDraggingChange={onDraggingChange} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showSensitiveAxes={showSensitiveAxes} theme={theme} />)}
+      {showArrows && simulation && <FieldArrowBatch points={simulation.plane.points} vectors={simulation.plane.vectors} max={max} />}
       {showLines && simulation?.lines.map((points, i) => points.length > 1 && (
-        <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={0.78} />
+        <Line key={i} points={points.map((p) => p.map((v) => v / 1000) as Vec3)} color="#d89533" lineWidth={1.25} transparent opacity={fieldLinesStale ? 0.28 : 0.78} />
       ))}
       <OrbitControls makeDefault enableDamping dampingFactor={0.08} />
     </Canvas>
   );
-}
+});
 
 function TripleInput({ label, value, unit, disabled = false, onChange }: { label: string; value: Vec3; unit: string; disabled?: boolean; onChange: (next: Vec3) => void }) {
   return (
@@ -1001,6 +1112,9 @@ export default function Simulator() {
   const [showArrows, setShowArrows] = useState(true);
   const [showMeshDebug, setShowMeshDebug] = useState(false);
   const [showSensitiveAxes, setShowSensitiveAxes] = useState(false);
+  const [liveFieldLinesWhileDragging, setLiveFieldLinesWhileDragging] = useState(DEFAULT_PERFORMANCE_SETTINGS.liveFieldLinesWhileDragging);
+  const [transformDragging, setTransformDragging] = useState(false);
+  const [fieldLinesStale, setFieldLinesStale] = useState(false);
   const [transformMode, setTransformMode] = useState<"translate" | "rotate">("translate");
   const [translationSnapMm, setTranslationSnapMm] = useState(DEFAULT_TRANSLATION_SNAP_MM);
   const [rotationSnapDeg, setRotationSnapDeg] = useState(DEFAULT_ROTATION_SNAP_DEG);
@@ -1034,10 +1148,13 @@ export default function Simulator() {
   const benchmarkWorkspace = useRef<BenchmarkWorkspaceSnapshot | null>(null);
   const themeInitialized = useRef(false);
   const keybindsInitialized = useRef(false);
+  const performanceSettingsInitialized = useRef(false);
   const sceneClipboard = useRef<SceneClipboard | null>(null);
   const sceneClipboardPasteCount = useRef(0);
   const shortcutStatusTimer = useRef<number | null>(null);
   const simulationRequest = useRef(0);
+  const simulationClientId = useId();
+  const motionRunId = useRef("");
   const liveSimulationAbort = useRef<AbortController | null>(null);
   const motionAbort = useRef<AbortController | null>(null);
 
@@ -1137,6 +1254,16 @@ export default function Simulator() {
   }, [theme]);
 
   useEffect(() => {
+    if (!performanceSettingsInitialized.current) {
+      performanceSettingsInitialized.current = true;
+      const stored = readPerformanceSettings(window.localStorage);
+      setLiveFieldLinesWhileDragging(stored.liveFieldLinesWhileDragging);
+      return;
+    }
+    writePerformanceSettings(window.localStorage, { version: 1, liveFieldLinesWhileDragging });
+  }, [liveFieldLinesWhileDragging]);
+
+  useEffect(() => {
     if (!keybindsInitialized.current) {
       keybindsInitialized.current = true;
       let storedKeybinds = cloneDefaultKeybinds();
@@ -1195,7 +1322,7 @@ export default function Simulator() {
 
   useEffect(() => {
     let active = true;
-    getProjectLibraryStatus(API).then((status) => {
+    getProjectLibraryStatus(API, "local").then((status) => {
       if (!active) return;
       setProjectLibraryStatus(status);
       setRepositoryDraft((current) => current || (status.github_login ? `${status.github_login}/FluxLab-Projects` : ""));
@@ -1204,6 +1331,17 @@ export default function Simulator() {
     });
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    if (!((settingsOpen && settingsTab === "general") || openProjectDialogOpen)) return;
+    let active = true;
+    getProjectLibraryStatus(API, "full").then((status) => {
+      if (active) setProjectLibraryStatus(status);
+    }).catch((cause) => {
+      if (active) setProjectLibraryError(cause instanceof Error ? cause.message : String(cause));
+    });
+    return () => { active = false; };
+  }, [openProjectDialogOpen, settingsOpen, settingsTab]);
 
   useEffect(() => {
     if (!settingsOpen || settingsTab !== "history" || !projectLibraryStatus.connected) return;
@@ -1249,6 +1387,7 @@ export default function Simulator() {
   useEffect(() => {
     if (motionFrames || motionPreparing) return;
     const requestId = ++simulationRequest.current;
+    const traceLinesThisRequest = showLines && (!transformDragging || liveFieldLinesWhileDragging);
     const controller = new AbortController();
     liveSimulationAbort.current = controller;
     const busyTimer = window.setTimeout(() => {
@@ -1262,12 +1401,22 @@ export default function Simulator() {
           sensors: sceneSensors,
           plane,
           planeOffset,
-          showLines,
+          showLines: traceLinesThisRequest,
+          showArrows,
           quality: "preview",
           signal: controller.signal,
+          requestContext: {
+            client_id: simulationClientId,
+            sequence: requestId,
+            purpose: "live",
+            run_id: transformDragging ? "viewport-drag" : "live-scene",
+          },
         });
         if (requestId !== simulationRequest.current) return;
-        setSimulation(nextSimulation);
+        setSimulation((current) => traceLinesThisRequest
+          ? nextSimulation
+          : { ...nextSimulation, lines: current?.lines ?? [] });
+        setFieldLinesStale(showLines && !traceLinesThisRequest);
         setMaterialQuality(nextSimulation.material_solver.quality);
         setSwitchStates((current) => {
           let next = current;
@@ -1297,7 +1446,7 @@ export default function Simulator() {
         });
         setError("");
       } catch (cause) {
-        if ((cause as Error).name !== "AbortError" && requestId === simulationRequest.current) {
+        if ((cause as Error).name !== "AbortError" && !/obsolete_simulation_request/.test(String(cause)) && requestId === simulationRequest.current) {
           setError(simulationFailureMessage("Material solve failed", cause));
         }
       } finally {
@@ -1311,7 +1460,7 @@ export default function Simulator() {
       controller.abort();
       if (liveSimulationAbort.current === controller) liveSimulationAbort.current = null;
     };
-  }, [sceneMagnets, sceneSoftBodies, sceneSensors, plane, planeOffset, showLines, motionFrames, motionPreparing]);
+  }, [sceneMagnets, sceneSoftBodies, sceneSensors, plane, planeOffset, showLines, showArrows, transformDragging, liveFieldLinesWhileDragging, motionFrames, motionPreparing, simulationClientId]);
 
   useEffect(() => {
     if (!motionPlaying || !motionFrames || motionFrame >= motionSteps) return;
@@ -1328,6 +1477,7 @@ export default function Simulator() {
 
   const invalidateMotionRun = () => {
     motionAbort.current?.abort();
+    void cancelSimulationRun(simulationClientId, motionRunId.current);
     motionAbort.current = null;
     setMotionPlaying(false);
     setMotionPreparing(false);
@@ -1411,14 +1561,18 @@ export default function Simulator() {
       : sensors;
     const starts = motionStarts ?? captureSceneTransforms([...startMagnets, ...startSoftBodies, ...startSensors]);
     const controller = new AbortController();
+    const runId = `${simulationClientId}-motion-${++simulationRequest.current}`;
+    motionRunId.current = runId;
     motionAbort.current = controller;
     setMotionPlaying(false);
     setMotionPreparing(true);
     setMotionProgress(0);
     setError("");
     try {
-      const frames: MotionFrame[] = [];
-      for (let frameNumber = 1; frameNumber <= motionSteps; frameNumber += 1) {
+      const frames = new Array<MotionFrame>(motionSteps);
+      let nextFrame = 1;
+      let completed = 0;
+      const solveFrame = async (frameNumber: number) => {
         const frameMagnets = objectsAtMotionFrame(startMagnets, starts, motionTargets, frameNumber, motionSteps);
         const frameSoftBodies = objectsAtMotionFrame(startSoftBodies, starts, motionTargets, frameNumber, motionSteps);
         const frameSensors = objectsAtMotionFrame(startSensors, starts, motionTargets, frameNumber, motionSteps);
@@ -1429,12 +1583,30 @@ export default function Simulator() {
           plane,
           planeOffset,
           showLines,
+          showArrows,
           quality,
           signal: controller.signal,
+          requestContext: {
+            client_id: simulationClientId,
+            sequence: frameNumber,
+            purpose: quality === "refined" ? "refine" : "motion",
+            run_id: runId,
+          },
         });
-        frames.push({ magnets: frameMagnets, softBodies: frameSoftBodies, sensors: frameSensors, simulation: frameSimulation });
-        setMotionProgress(frameNumber / motionSteps);
-      }
+        frames[frameNumber - 1] = { magnets: frameMagnets, softBodies: frameSoftBodies, sensors: frameSensors, simulation: frameSimulation };
+        completed += 1;
+        setMotionProgress(completed / motionSteps);
+      };
+      const worker = async () => {
+        while (!controller.signal.aborted) {
+          const frameNumber = nextFrame;
+          nextFrame += 1;
+          if (frameNumber > motionSteps) return;
+          await solveFrame(frameNumber);
+        }
+      };
+      const concurrency = startSoftBodies.some((body) => body.visible) ? 1 : 2;
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
       if (controller.signal.aborted) return;
       setMotionStarts(starts);
       setMotionFrames(frames);
@@ -1448,6 +1620,7 @@ export default function Simulator() {
       }
     } finally {
       if (motionAbort.current === controller) motionAbort.current = null;
+      if (motionRunId.current === runId) motionRunId.current = "";
       setMotionPreparing(false);
     }
   };
@@ -1467,6 +1640,7 @@ export default function Simulator() {
 
   const cancelMotionPreparation = () => {
     motionAbort.current?.abort();
+    void cancelSimulationRun(simulationClientId, motionRunId.current);
     motionAbort.current = null;
     setMotionPreparing(false);
     setMotionProgress(0);
@@ -1483,7 +1657,14 @@ export default function Simulator() {
         plane,
         planeOffset,
         showLines,
+        showArrows,
         quality: "refined",
+        requestContext: {
+          client_id: simulationClientId,
+          sequence: ++simulationRequest.current,
+          purpose: "refine",
+          run_id: "refine-current",
+        },
       });
       setSimulation(next);
       setMaterialQuality("refined");
@@ -2020,8 +2201,7 @@ export default function Simulator() {
     void saveProjectWithName(projectName, true);
   }
 
-  useEffect(() => {
-    const handleKeyboardShortcut = (event: KeyboardEvent) => {
+  const handleKeyboardShortcut = useEffectEvent((event: KeyboardEvent) => {
       if (recordingKeybind) {
         event.preventDefault();
         event.stopPropagation();
@@ -2090,10 +2270,12 @@ export default function Simulator() {
         const deletedName = deleteSelectedObject();
         announceShortcut(deletedName ? `Deleted ${deletedName}` : "Select a scene object to delete");
       }
-    };
+  });
+
+  useEffect(() => {
     window.addEventListener("keydown", handleKeyboardShortcut);
     return () => window.removeEventListener("keydown", handleKeyboardShortcut);
-  });
+  }, []);
 
   const loadProjectState = (project: FluxLabProjectState, versionCommit: string | null = null) => {
     benchmarkWorkspace.current = null;
@@ -2290,7 +2472,7 @@ export default function Simulator() {
     try {
       const cases = groupBenchMeasurements(parseBenchCsv(await file.text()));
       const comparisons: BenchComparison[] = [];
-      for (const benchCase of cases) {
+      for (const [caseIndex, benchCase] of cases.entries()) {
         const measurement = benchCase.measurement;
         const material = getSoftMaterial(measurement.materialId);
         if (!material) throw new Error(`Case ${benchCase.caseId}: unknown material_id ${measurement.materialId}.`);
@@ -2332,7 +2514,14 @@ export default function Simulator() {
           plane: "xy",
           planeOffset: measurement.sensorPosition[2],
           showLines: false,
+          showArrows: false,
           quality: "refined",
+          requestContext: {
+            client_id: simulationClientId,
+            sequence: caseIndex + 1,
+            purpose: "validation",
+            run_id: `validation-${file.name}`,
+          },
           useMechanicalSensorOffsets: false,
         });
         const field = result.sensor_fields[fixtureSensor.id]?.local;
@@ -2847,7 +3036,7 @@ export default function Simulator() {
         <section className="center">
           <div className="viewport">
             <div className="canvas-wrap">
-              <MagneticScene magnets={sceneMagnets} softBodies={sceneSoftBodies} sensors={sceneSensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateViewportMagnetTransform(id, { position })} onMagnetRotate={(id, rotation) => updateViewportMagnetTransform(id, { rotation })} onSoftBodyMove={(id, position) => updateViewportSoftBodyTransform(id, { position })} onSoftBodyRotate={(id, rotation) => updateViewportSoftBodyTransform(id, { rotation })} onSensorMove={(id, position) => updateViewportSensorTransform(id, { position })} onSensorRotate={(id, rotation) => updateViewportSensorTransform(id, { rotation })} transformMode={transformMode} transformLocked={transformEditingLocked} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showArrows={showArrows} showLines={showLines} showMeshDebug={showMeshDebug} showSensitiveAxes={showSensitiveAxes} theme={theme} />
+              <MagneticScene magnets={sceneMagnets} softBodies={sceneSoftBodies} sensors={sceneSensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateViewportMagnetTransform(id, { position })} onMagnetRotate={(id, rotation) => updateViewportMagnetTransform(id, { rotation })} onSoftBodyMove={(id, position) => updateViewportSoftBodyTransform(id, { position })} onSoftBodyRotate={(id, rotation) => updateViewportSoftBodyTransform(id, { rotation })} onSensorMove={(id, position) => updateViewportSensorTransform(id, { position })} onSensorRotate={(id, rotation) => updateViewportSensorTransform(id, { rotation })} onDraggingChange={setTransformDragging} transformMode={transformMode} transformLocked={transformEditingLocked} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showArrows={showArrows} showLines={showLines} fieldLinesStale={fieldLinesStale} showMeshDebug={showMeshDebug} showSensitiveAxes={showSensitiveAxes} theme={theme} />
             </div>
             <div className="view-toolbar">
               <button disabled={transformEditingLocked} className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
@@ -2864,6 +3053,7 @@ export default function Simulator() {
               </div>
             </div>
             {shortcutStatus && <div className="shortcut-toast" role="status" aria-live="polite">{shortcutStatus}</div>}
+            {fieldLinesStale && <div className="field-lines-updating" role="status">Field lines update on release</div>}
             {error && <div className="error-banner">{error}</div>}
             <div className="legend">
               <span className="legend-item"><i className="swatch" style={{ background: "var(--north)" }} /> North face</span>
@@ -3186,6 +3376,10 @@ export default function Simulator() {
                     <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
                       <input type="checkbox" checked={showLines} onChange={(event) => { invalidateMotionRun(); setShowLines(event.target.checked); }} />
                       <span><div className="object-name">Field lines</div><div className="object-meta">Trace the combined vector field</div></span>
+                    </label>
+                    <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
+                      <input type="checkbox" checked={liveFieldLinesWhileDragging} onChange={(event) => setLiveFieldLinesWhileDragging(event.target.checked)} />
+                      <span><div className="object-name">Live field lines while dragging</div><div className="object-meta">Off is faster: keep the previous lines faintly visible, then update exactly on release</div></span>
                     </label>
                     <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}>
                       <input type="checkbox" checked={showArrows} onChange={(event) => setShowArrows(event.target.checked)} />

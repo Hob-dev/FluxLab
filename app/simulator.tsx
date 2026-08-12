@@ -1,9 +1,9 @@
 "use client";
 
-import { Canvas } from "@react-three/fiber";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei";
 import * as THREE from "three";
-import { ChangeEvent, FormEvent, memo, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   calculateCt130,
   calculateDrv5055,
@@ -706,6 +706,31 @@ function FieldArrowBatch({ points, vectors, max }: { points: Vec3[]; vectors: Ve
   </>;
 }
 
+function ViewportDiagnostics() {
+  const gl = useThree((state) => state.gl);
+  const enabled = useRef(false);
+  const snapshot = useCallback(() => ({
+    memory: { ...gl.info.memory },
+    render: { ...gl.info.render },
+    programs: gl.info.programs?.length ?? 0,
+  }), [gl]);
+  useFrame(() => {
+    if (enabled.current) document.querySelector("canvas")?.setAttribute("data-fluxlab-viewport-diagnostics", JSON.stringify(snapshot()));
+  });
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("fluxlabPerf") !== "1") return;
+    enabled.current = true;
+    window.__fluxlabViewportDiagnostics = snapshot;
+    document.querySelector("canvas")?.setAttribute("data-fluxlab-viewport-diagnostics", JSON.stringify(snapshot()));
+    return () => {
+      enabled.current = false;
+      delete window.__fluxlabViewportDiagnostics;
+      document.querySelector("canvas")?.removeAttribute("data-fluxlab-viewport-diagnostics");
+    };
+  }, [snapshot]);
+  return null;
+}
+
 const MagneticScene = memo(function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onSensorMove, onSensorRotate, onDraggingChange, transformMode, transformLocked, translationSnapMm, rotationSnapDeg, showArrows, showLines, fieldLinesStale, showMeshDebug, showSensitiveAxes, theme }: {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
@@ -738,15 +763,8 @@ const MagneticScene = memo(function MagneticScene({ magnets, softBodies, sensors
       frameloop="demand"
       camera={{ position: [0.024, 0.021, 0.025], fov: 43, near: 0.0001, far: 10 }}
       onPointerMissed={() => onSelect("")}
-      onCreated={({ gl }) => {
-        if (new URLSearchParams(window.location.search).get("fluxlabPerf") !== "1") return;
-        window.__fluxlabViewportDiagnostics = () => ({
-          memory: { ...gl.info.memory },
-          render: { ...gl.info.render },
-          programs: gl.info.programs?.length ?? 0,
-        });
-      }}
     >
+      <ViewportDiagnostics />
       <color attach="background" args={[dark ? "#0d1310" : "#e9e9e3"]} />
       <ambientLight intensity={dark ? 1.25 : 1.5} />
       <directionalLight position={[.02,.03,.04]} intensity={2.2} />

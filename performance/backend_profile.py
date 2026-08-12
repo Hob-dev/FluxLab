@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime, timezone
+import gc
 import json
 from pathlib import Path
 import platform
@@ -144,20 +145,34 @@ def motion(lines: bool) -> dict:
 
 def cache_stress() -> dict:
     clear_material_cache()
-    samples: list[float] = []
-    for index in range(100):
+    # Populate the bounded cache and let NumPy/SciPy establish their allocator
+    # high-water marks before measuring retained growth. The acceptance gate is
+    # explicitly "after cache warm-up", not process-cold allocation cost.
+    for index in range(40):
         plate = soft_plate(0)
         plate["position"] = [index * 0.07, 0, 4]
         simulate(request([magnet(0)], [sensor(0)], [plate]))
+    gc.collect()
+    warmed_working_set = working_set_mb()
+
+    samples: list[float] = []
+    for index in range(100):
+        plate = soft_plate(0)
+        plate["position"] = [(index + 40) * 0.07, 0, 4]
+        simulate(request([magnet(0)], [sensor(0)], [plate]))
+        gc.collect()
         current = working_set_mb()
         if current is not None: samples.append(current)
     final = samples[-20:]
     return {
+        "warmup_solves": 40,
         "solves": 100,
         "cache": material_cache_stats(),
+        "working_set_after_warmup_mb": warmed_working_set,
         "working_set_start_mb": samples[0] if samples else None,
         "working_set_end_mb": samples[-1] if samples else None,
         "final_twenty_range_mb": max(final) - min(final) if final else None,
+        "final_twenty_growth_mb": final[-1] - final[0] if final else None,
     }
 
 

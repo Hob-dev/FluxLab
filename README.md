@@ -36,6 +36,7 @@ FluxLab is a local, interactive magnetic-system simulator for permanent magnets,
 - Device-persistent Light and Dark interface themes under Settings → General
 - Configurable Copy, Paste, Add object, Delete object, and Quick save shortcuts under Settings → Keybinds, with Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+D, and Ctrl+S defaults
 - Optional GitHub project library with one repository for every project, deduplicated version checkpoints, push/sync status, non-destructive restore, and explicit JSON export
+- Demand-rendered 3D viewport with batched vector arrows, bounded magnetic caches, cancellable/coalesced live requests, and release-time field-line updates during dragging
 
 The DRV5055 package selector changes more than its appearance: FluxLab uses the chosen package's body dimensions and datasheet Hall-center offset when it samples the magnetic field. The LPG TO-92 model uses a 4.00 × 3.15 × 1.62 mm displayed body, 1.27 mm lead pitch, and a local sensing offset of `(0, +0.035, +0.220) mm` derived from TI Figure 6-5. TI specifies 15.1–15.5 mm supplied leads; the 3D scene renders them trimmed to 4 mm because installed lead length depends on the PCB assembly. Existing projects without package metadata continue to use DBZ SOT-23.
 
@@ -47,7 +48,21 @@ Open PowerShell in this folder and run:
 .\start-simulator.ps1
 ```
 
-Then open `http://localhost:3000`. The script starts both the Magpylib physics service and the web interface.
+Then open `http://localhost:3000`. The default **Production** mode reuses unchanged Python dependencies and frontend assets, starts both services, repairs partial starts, and safely reuses a healthy existing FluxLab instance. A Windows compatibility proxy serves production client assets while Vinext handles server rendering. For frontend development with HMR, run:
+
+```powershell
+.\start-simulator.ps1 -Mode Development
+```
+
+The launcher never stops a process it cannot identify as belonging to this workspace. A duplicate healthy launch returns immediately.
+
+## Desktop performance behavior
+
+The field plane uses one batched line geometry and one instanced cone mesh rather than 169 independent `ArrowHelper` objects. The canvas renders on demand while idle, and temporary debug/selection geometries are explicitly disposed. When **Settings â†’ Viewport â†’ Visualization â†’ Live field lines while dragging** is off (the default), existing lines remain faintly visible while an object is manipulated, sensor fields and vector arrows continue to update, and one exact field-line solve runs on release. The preference is device-local and is not written into project JSON.
+
+The API skips the 13 Ã— 13 vector plane whenever arrows are hidden, coalesces obsolete live requests, supports explicit motion-run cancellation, and caches exact line paths independently of sensor and plane edits. Soft-material timing workers are bypassed only for the pinned `magpylib-material-response==0.4.0` version after numerical-equivalence regression testing. Material cache entries are bounded by both 32 scenes and 4096 solved cells; motion-frame material solutions remain transient.
+
+Reproducible Windows fixtures and the original baseline are in `performance/`. Run `.\.venv\Scripts\python.exe performance\backend_profile.py` to profile the default scene, eight magnets, 25 sensors, one/four soft plates, all four reference cases, 20-frame motion, and a 100-scene cache stress run. Add `?fluxlabPerf=1` to the local URL only during testing to expose `window.__fluxlabViewportDiagnostics()`; normal sessions do not install the hook.
 
 ## GitHub project history
 

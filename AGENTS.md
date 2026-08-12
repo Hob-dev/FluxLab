@@ -136,7 +136,7 @@ Sensors are observers and do not alter or consume the field. Adding probes there
 
 ### Vector planes and field lines
 
-`plane_points()` creates an XY, XZ, or YZ observer grid. The current frontend requests a 28 mm span with a 13-by-13 grid.
+`plane_points()` creates an XY, XZ, or YZ observer grid. The current frontend requests a 28 mm span with a 13-by-13 grid, but sends `vector_plane: false` and skips the stage completely while field arrows are hidden.
 
 `trace_lines()` numerically follows the normalized combined field in both directions from seeds placed around visible magnets. These lines are visualization paths, not separate physical objects interacting with one another. Current performance limits are intentional:
 
@@ -145,7 +145,9 @@ Sensors are observers and do not alter or consume the field. Adding probes there
 - 90 integration steps in each direction
 - integration is vectorized across active paths
 
-Changing these limits can make live editing noticeably slower. Measure response time before increasing them.
+Changing these limits can make live editing noticeably slower. Measure response time before increasing them. Exact line paths have a separate bounded LRU keyed only by magnetic/material geometry and tracer configuration, so sensor-only and plane-only edits reuse them.
+
+`backend/simulation_jobs.py` owns additive page-client sequencing and explicit run cancellation. Live requests are latest-wins per client; obsolete work is rejected before the material lock or between sensors, planes, and line tracing. `apply_demag` is synchronous and may finish before cancellation is observed. `backend/material_solver.py` contains a version-guarded 0.4.0 timing compatibility shim and a dual-limited 32-entry/4096-cell cache. Do not broaden the shim to another dependency version without a numerical-equivalence test.
 
 ## Frontend state, magnet materials, and sensor models
 
@@ -162,6 +164,7 @@ GitHub project-library state is optional and local-service-backed. The Settings 
 - Clicking a sensor package in 3D or its scene-list entry selects it.
 - Selected sensors use the same directly attached Move/Rotate gizmo and millimetre translation snap as magnets and soft plates. Sensor start/end transforms are interpolated during prepared motion playback, and the backend samples the transformed sensing sites at every frame.
 - The header settings gear toggles `settingsOpen`. While true, the General, Viewport, Keybinds, and Version history tabs replace the entire right inspector without changing `selectedId`; object selection may continue behind them, and closing Settings reveals the inspector for the most recently selected object. Viewport settings owns project-persisted `translationSnapMm` and `rotationSnapDeg` controls plus the complete visualization group (`showLines`, `showArrows`, `showSensitiveAxes`, conditional `showMeshDebug`, `plane`, and `planeOffset`); do not restore competing transform or Visualization controls to the scene overlays or left sidebar. `getSensorSensitiveAxes()` is the authoritative mapping from a datasheet model to its local sensing directions. The optional two-ended guides are anchored at every physical sensing offset, inherit the package transform, use red/green/blue for local X/Y/Z, and deliberately have raycasting disabled. Move step is 0.01–100 mm and Rotate step is 0.1–180° with a 5° default. Three.js `TransformControls.rotationSnap` consumes radians, so convert the saved degree value exactly once at the component boundary for permanent magnets, soft bodies, and sensors. Keep future preferences inside this takeover instead of adding competing panels.
+- `liveFieldLinesWhileDragging` is a versioned device-local preference and defaults off. During a drag, preserve existing lines with reduced opacity, request fields without line tracing, and run one exact trace on release. It is not project state. The vector plane is one shaft `BufferGeometry` plus one instanced cone mesh; do not restore per-arrow primitives. The Canvas uses `frameloop="demand"`. The `?fluxlabPerf=1` diagnostics hook is test-only and must stay absent from ordinary sessions and project files.
 - Light is the default interface theme and Dark is the only alternate theme. The selection is the device-local `fluxlab-theme` browser preference, applied as `data-theme` on the root document and bootstrapped in `app/layout.tsx` to prevent a light flash. It must not be added to project JSON or Git checkpoints.
 - Copy object, Paste object, Add object, Delete object, and Quick save default to Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+D, and Ctrl+S. The configurable values live in the versioned device-local `fluxlab-keybinds` browser preference, not project JSON; normalization must retain backward compatibility with stored settings that predate newer actions and migrate the former Ctrl+Shift+A Add object default once. Add object opens the modal picker for cylinder/cuboid permanent magnets, soft plates, and sensor probes, replacing the old Scene objects add-button grid. Copy stores a deep-cloned scene object plus its independent motion target in session memory. Paste creates a new ID and collision-free copy name, offsets both endpoints by +2 mm on X (cascading another 2 mm for repeated pastes), and selects the copy. Delete removes the selected object and its motion target, including switch-state cleanup for sensor probes. Quick save reuses the header save pipeline: it saves immediately once `lastSavedAt` establishes a saved project identity, but opens the existing naming dialog for a new or unsaved project. Do not trigger object shortcuts from inputs, text areas, select controls, editable content, or another open project/add-object dialog, and do not paste into an active prepared-motion cache. Quick save deliberately remains available while a form control is focused; the editable-target guard preserves ordinary Ctrl+A Select All and Ctrl+D browser behavior inside fields.
 - The header New project action uses a confirmation dialog, aborts active live/motion solves, generates a new `projectId`, and restores the default two-magnet/one-sensor scene plus default view, motion, benchmark, validation, sensor-switch, and scene-clipboard state. It deliberately preserves GitHub connection/library records and the device-local theme and keybinds.
@@ -219,8 +222,9 @@ The first benchmark loaded during a browser session snapshots the current worksp
 The service runs at `http://127.0.0.1:8000`.
 
 - `GET /api/health`: returns status, engine name, and Magpylib version.
-- `POST /api/simulate`: accepts magnets, sensors, plane configuration, resolution, and a field-line flag.
-- `GET /api/project-library/status`: reports GitHub CLI identity, connection, branch, and ahead/behind counts without exposing credentials.
+- `POST /api/simulate`: accepts magnets, sensors, plane configuration, resolution, field-line and vector-plane flags, plus optional request sequencing context. Responses add stage timings and cache diagnostics without removing existing fields.
+- `POST /api/simulation-jobs/cancel`: cooperatively cancels later stages for a client/run ID.
+- `GET /api/project-library/status`: accepts `mode=local|full`; local mode reads only the connection record, while full mode checks GitHub CLI identity and ahead/behind state without exposing credentials.
 - `POST /api/project-library/connect` and `/disconnect`: clone or create one explicit GitHub repository and manage FluxLab's connection record.
 - `POST /api/project-library/checkpoint`: write, deduplicate, commit, and attempt to push one project snapshot.
 - `GET /api/project-library/history/{project_id}` and `POST /api/project-library/restore`: list or read only commits for that stable project path.
@@ -256,7 +260,7 @@ Recommended local start on Windows:
 .\start-simulator.ps1
 ```
 
-This creates `.venv` on first run, installs Python requirements, starts Uvicorn on port 8000, and starts the web interface on port 3000.
+This creates `.venv` on first run, installs Python requirements only when their hash changes, builds production assets only when frontend inputs change, starts Uvicorn on port 8000, and starts the web interface on port 3000. `-Mode Development` explicitly enables HMR. The production wrapper works around Vinext 0.0.50's Windows nested-static-path issue by serving `dist/client/assets` on the public port and proxying server-rendered requests to a private Vinext port.
 
 Useful checks:
 
@@ -302,6 +306,7 @@ Use an FEM tool such as FEMM, COMSOL, or Ansys Maxwell when those effects matter
 - The main interactive UI remains in a large `simulator.tsx`; benchmark records are already extracted to `reference-benchmarks.ts`. If the UI grows, prefer extracting physics API types, scene components, and project serialization into focused modules without changing behavior.
 - The 3D scene uses metre-scale Three.js coordinates even though UI values are millimetres. The camera near plane must remain much smaller than the scene (`0.0001` currently); a larger default near plane clips the entire scene.
 - Full field-line recomputation is debounced by 160 ms. Preserve responsive previews when adding expensive calculations.
+- Performance baselines and the reproducible runner live in `performance/`. Preserve permanent-only values to 1e-12, soft-material values to 1e-10 relative tolerance, and exact cached line coordinates. Keep the material cache bounded by entries and solved cells.
 
 ## Agent change checklist
 

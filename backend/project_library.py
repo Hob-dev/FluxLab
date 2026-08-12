@@ -178,8 +178,8 @@ class GitHubProjectLibrary:
         behind_text, ahead_text = (counts.stdout.split() + ["0", "0"])[:2]
         return int(ahead_text), int(behind_text)
 
-    def status(self) -> dict[str, Any]:
-        authenticated, login = self._github_auth()
+    def status(self, local_only: bool = False) -> dict[str, Any]:
+        authenticated, login = (False, None) if local_only else self._github_auth()
         config = self._read_config()
         response: dict[str, Any] = {
             "connected": False,
@@ -190,6 +190,7 @@ class GitHubProjectLibrary:
             "branch": None,
             "ahead": 0,
             "behind": 0,
+            "auth_checked": not local_only,
         }
         if not config:
             return response

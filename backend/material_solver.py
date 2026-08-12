@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from threading import Lock
 from time import perf_counter
-from typing import Any, Literal
+from typing import Any, Callable, Iterator, Literal
 
 import magpylib as magpy
 import numpy as np
 from magpylib_material_response import __version__ as material_response_version, disable_logging
+import magpylib_material_response.demag as demag_module
 from magpylib_material_response.demag import apply_demag
 from magpylib_material_response.meshing import mesh_Cuboid
 from magpylib_material_response.meshing_utils import cells_from_dimension
@@ -22,9 +24,33 @@ QUALITY_SETTINGS = {
     "preview": {"target": 96, "cap": 128},
     "refined": {"target": 384, "cap": 512},
 }
-CACHE_SIZE = 16
+CACHE_ENTRY_LIMIT = 32
+CACHE_CELL_LIMIT = 4096
 
 disable_logging()
+
+
+# magpylib-material-response 0.4.0 starts and joins a polling thread for every
+# timing context even after its log sink has been disabled. The threads do not
+# participate in the solve, and on Windows they dominate small preview solves.
+# Keep this narrow, version-guarded compatibility shim until the dependency can
+# skip timing workers itself.
+ORIGINAL_TIMELOG = demag_module.timelog
+
+
+@contextmanager
+def _silent_timelog(_message: str, min_log_time: float | None = None) -> Iterator[None]:
+    del min_log_time
+    yield
+
+
+TIMING_THREADS_BYPASSED = material_response_version == "0.4.0"
+if TIMING_THREADS_BYPASSED:
+    demag_module.timelog = _silent_timelog
+
+
+class MaterialSolveCancelled(RuntimeError):
+    """Raised between solver stages when a request has become obsolete."""
 
 
 @dataclass(frozen=True)
@@ -36,11 +62,24 @@ class MaterialSceneSolution:
 
 _cache: OrderedDict[str, MaterialSceneSolution] = OrderedDict()
 _cache_lock = Lock()
+_cache_cells = 0
 
 
 def clear_material_cache() -> None:
+    global _cache_cells
     with _cache_lock:
         _cache.clear()
+        _cache_cells = 0
+
+
+def material_cache_stats() -> dict[str, int]:
+    with _cache_lock:
+        return {
+            "entries": len(_cache),
+            "cells": _cache_cells,
+            "entry_limit": CACHE_ENTRY_LIMIT,
+            "cell_limit": CACHE_CELL_LIMIT,
+        }
 
 
 def material_scene_key(payload: Any) -> str:
@@ -111,11 +150,33 @@ def _body_warnings(bodies: list[dict[str, Any]], results: tuple[dict[str, Any], 
     return warnings
 
 
+def _attach_body_metadata(
+    bodies: list[dict[str, Any]],
+    results: tuple[dict[str, Any], ...],
+) -> tuple[dict[str, Any], ...]:
+    """Attach request-local IDs and recompute diagnostic-only saturation state."""
+    attached: list[dict[str, Any]] = []
+    for body, result in zip(bodies, results, strict=True):
+        peak = float(result["peak_polarization_t"])
+        saturation = float(body["saturationReferenceT"])
+        ratio = peak / saturation if saturation > 0 else float("inf")
+        attached.append({
+            **result,
+            "id": body["id"],
+            "saturation_ratio": ratio,
+            "validity": "outside_linear_model" if ratio >= 1 else "near_limit" if ratio >= 0.75 else "valid",
+        })
+    return tuple(attached)
+
+
 def solve_soft_materials(
     permanent_sources: list[Any],
     bodies: list[dict[str, Any]],
     quality: MaterialQuality,
     cache_key: str,
+    *,
+    cache_policy: Literal["persistent", "transient"] = "persistent",
+    should_cancel: Callable[[], bool] | None = None,
 ) -> MaterialSceneSolution:
     active = [body for body in bodies if body.get("visible", True)]
     if not active:
@@ -131,21 +192,27 @@ def solve_soft_materials(
                 "cache_hit": False,
                 "warnings": [],
                 "engine": f"magpylib-material-response {material_response_version}",
+                "timing_threads_bypassed": TIMING_THREADS_BYPASSED,
             },
         )
 
+    global _cache_cells
     with _cache_lock:
-        cached = _cache.get(cache_key)
+        if should_cancel and should_cancel():
+            raise MaterialSolveCancelled("The material solve was superseded before it started.")
+
+        cached = _cache.get(cache_key) if cache_policy == "persistent" else None
         if cached is not None:
             _cache.move_to_end(cache_key)
+            body_results = _attach_body_metadata(active, cached.body_results)
             diagnostics = {
                 **cached.solver,
                 "solve_ms": 0.0,
                 "cached_solve_ms": cached.solver["solve_ms"],
                 "cache_hit": True,
-                "warnings": _body_warnings(active, cached.body_results),
+                "warnings": _body_warnings(active, body_results),
             }
-            return MaterialSceneSolution(cached.sources, cached.body_results, diagnostics)
+            return MaterialSceneSolution(cached.sources, body_results, diagnostics)
 
         started = perf_counter()
         divisions = _allocate_cells(active, quality)
@@ -182,6 +249,8 @@ def solve_soft_materials(
             pairs_matching=True,
             min_log_time=0.05,
         )
+        if should_cancel and should_cancel():
+            raise MaterialSolveCancelled("The material solve completed after its request was superseded.")
         solved_soft = list(solved.sources_all)
         solved_sources = tuple([*permanent_sources, *solved_soft])
         body_results = tuple(
@@ -200,10 +269,17 @@ def solve_soft_materials(
             "cache_hit": False,
             "warnings": warnings,
             "engine": f"magpylib-material-response {material_response_version}",
+            "timing_threads_bypassed": TIMING_THREADS_BYPASSED,
         }
         solution = MaterialSceneSolution(solved_sources, body_results, diagnostics)
-        _cache[cache_key] = solution
-        _cache.move_to_end(cache_key)
-        while len(_cache) > CACHE_SIZE:
-            _cache.popitem(last=False)
+        if cache_policy == "persistent":
+            previous = _cache.pop(cache_key, None)
+            if previous is not None:
+                _cache_cells -= int(previous.solver["cell_count"])
+            _cache[cache_key] = solution
+            _cache_cells += len(soft_cells)
+            _cache.move_to_end(cache_key)
+            while len(_cache) > CACHE_ENTRY_LIMIT or _cache_cells > CACHE_CELL_LIMIT:
+                _, evicted = _cache.popitem(last=False)
+                _cache_cells -= int(evicted.solver["cell_count"])
         return solution

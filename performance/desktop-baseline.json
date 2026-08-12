@@ -1,0 +1,33 @@
+{
+  "recorded_at": "2026-08-12T00:00:00-07:00",
+  "purpose": "Pre-optimization desktop baseline and acceptance reference",
+  "environment": {
+    "os": "Windows 10 Enterprise N 10.0.19045",
+    "cpu": "AMD Ryzen 5 1600X, 6 cores / 12 threads",
+    "ram_gib": 32,
+    "gpu": "NVIDIA GeForce RTX 3070, driver 32.0.15.9186",
+    "python": "3.13.0",
+    "magpylib": "5.2.3",
+    "magpylib_material_response": "0.4.0",
+    "node": "22.23.1"
+  },
+  "before": {
+    "motion_20_frames_no_lines_seconds": 0.312,
+    "motion_20_frames_with_lines_seconds": 8.542,
+    "soft_preview_ms_per_frame": 920,
+    "soft_refined_ms_per_frame": 1100,
+    "three_queued_soft_solves_seconds": [1.0, 1.95, 2.84],
+    "simulator_chunk_minified_kib": 1089,
+    "material_cache_working_set_mib": { "start": 106.9, "end": 127.4, "peak": 156.2 },
+    "vector_plane": { "arrow_helpers": 169, "renderable_components": 338 }
+  },
+  "gates": {
+    "permanent_absolute_relative_tolerance": 1e-12,
+    "soft_relative_tolerance": 1e-10,
+    "fresh_preview_median_ms_max": 300,
+    "sensor_only_cached_lines_median_ms_max": 50,
+    "simulator_chunk_minified_kib_max": 850,
+    "warm_production_start_seconds_max": 5,
+    "duplicate_start_seconds_max": 2
+  }
+}

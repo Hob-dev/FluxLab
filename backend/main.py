@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from math import cos, pi, sin
-from typing import Any, Literal
+from time import perf_counter
+from typing import Any, Callable, Literal
 
 import magpylib as magpy
 import numpy as np
@@ -10,8 +11,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scipy.spatial.transform import Rotation
 
-from backend.material_solver import material_response_version, material_scene_key, solve_soft_materials
+from backend.field_line_cache import field_line_cache_stats, get_field_lines, put_field_lines
+from backend.material_solver import (
+    MaterialSolveCancelled,
+    material_cache_stats,
+    material_response_version,
+    material_scene_key,
+    solve_soft_materials,
+)
 from backend.project_library import GitHubProjectLibrary, ProjectLibraryError
+from backend.simulation_jobs import JobContext, simulation_jobs
 
 
 class Magnet(BaseModel):
@@ -74,8 +83,22 @@ class SimulationRequest(BaseModel):
     plane_offset: float = 0.0
     span: float = 24.0
     resolution: int = Field(default=13, ge=7, le=25)
+    vector_plane: bool = True
     field_lines: bool = True
     material_quality: Literal["preview", "refined"] = "preview"
+    request_context: "SimulationRequestContext | None" = None
+
+
+class SimulationRequestContext(BaseModel):
+    client_id: str = Field(default="", max_length=80)
+    sequence: int = Field(default=0, ge=0)
+    purpose: Literal["legacy", "live", "motion", "refine", "benchmark", "validation"] = "legacy"
+    run_id: str = Field(default="", max_length=80)
+
+
+class SimulationCancelRequest(BaseModel):
+    client_id: str = Field(min_length=1, max_length=80)
+    run_id: str = Field(min_length=1, max_length=80)
 
 
 class GitHubConnectRequest(BaseModel):
@@ -175,7 +198,16 @@ def field_line_seed_points(magnets: list[Magnet]) -> np.ndarray:
     return np.asarray(seeds, dtype=float)
 
 
-def trace_lines(sources, magnets: list[Magnet], span: float):
+class SimulationCancelled(RuntimeError):
+    """Raised when a request no longer represents the current client state."""
+
+
+def trace_lines(
+    sources,
+    magnets: list[Magnet],
+    span: float,
+    should_cancel: Callable[[], bool] | None = None,
+):
     if not sources:
         return []
 
@@ -191,6 +223,8 @@ def trace_lines(sources, magnets: list[Magnet], span: float):
         paths = [[point.tolist()] for point in points]
         active = np.ones(len(points), dtype=bool)
         for _ in range(90):
+            if should_cancel and should_cancel():
+                raise SimulationCancelled("Field-line tracing was superseded.")
             indices = np.flatnonzero(active)
             if len(indices) == 0:
                 break
@@ -229,8 +263,8 @@ def health():
 
 
 @app.get("/api/project-library/status")
-def project_library_status():
-    return project_library.status()
+def project_library_status(mode: Literal["local", "full"] = "full"):
+    return project_library.status(local_only=mode == "local")
 
 
 @app.post("/api/project-library/connect")
@@ -311,11 +345,39 @@ def sync_project_library():
         project_library_error(error)
 
 
+@app.post("/api/simulation-jobs/cancel")
+def cancel_simulation_job(request: SimulationCancelRequest):
+    simulation_jobs.cancel(request.client_id, request.run_id)
+    return {"cancelled": True}
+
+
 @app.post("/api/simulate")
 def simulate(request: SimulationRequest):
+    total_started = perf_counter()
+    stage_started = total_started
+    context_model = request.request_context or SimulationRequestContext()
+    context = JobContext(
+        client_id=context_model.client_id,
+        sequence=context_model.sequence,
+        purpose=context_model.purpose,
+        run_id=context_model.run_id,
+    )
+    simulation_jobs.register(context)
+
+    def should_cancel() -> bool:
+        return simulation_jobs.is_cancelled(context)
+
+    def require_current() -> None:
+        if should_cancel():
+            raise HTTPException(status_code=409, detail="obsolete_simulation_request")
+
+    require_current()
     permanent_sources = build_sources(request.magnets)
+    build_sources_ms = (perf_counter() - stage_started) * 1000
+    stage_started = perf_counter()
     soft_payload = [body.model_dump() for body in request.soft_bodies]
-    cache_key = material_scene_key({
+    active_soft = [body for body in soft_payload if body["visible"]]
+    material_payload = {
         "magnets": [
             {
                 "shape": magnet.shape,
@@ -329,25 +391,31 @@ def simulate(request: SimulationRequest):
         ],
         "soft_bodies": [
             {
-                "id": body["id"],
                 "position": body["position"],
                 "rotation": body["rotation"],
                 "dimensions": body["dimensions"],
                 "relativePermeability": body["relativePermeability"],
-                "saturationReferenceT": body["saturationReferenceT"],
-                "coercivityAm": body["coercivityAm"],
-                "referenceTemperatureC": body["referenceTemperatureC"],
             }
-            for body in soft_payload if body["visible"]
+            for body in active_soft
         ],
-        "quality": request.material_quality,
-    })
-    material_solution = solve_soft_materials(
-        permanent_sources,
-        soft_payload,
-        request.material_quality,
-        cache_key,
-    )
+        "quality": request.material_quality if active_soft else "permanent_only",
+    }
+    cache_key = material_scene_key(material_payload)
+    cache_policy = "transient" if context.purpose in {"motion", "validation"} else "persistent"
+    try:
+        material_solution = solve_soft_materials(
+            permanent_sources,
+            soft_payload,
+            request.material_quality,
+            cache_key,
+            cache_policy=cache_policy,
+            should_cancel=should_cancel,
+        )
+    except MaterialSolveCancelled as error:
+        raise HTTPException(status_code=409, detail="obsolete_simulation_request") from error
+    material_ms = (perf_counter() - stage_started) * 1000
+    stage_started = perf_counter()
+    require_current()
     sources = list(material_solution.sources)
     sensor_fields = {}
     if request.sensors:
@@ -387,10 +455,44 @@ def simulate(request: SimulationRequest):
                 "sample_position": np.mean(site_positions, axis=0).tolist(),
                 "channel_fields": channels,
             }
+    sensors_ms = (perf_counter() - stage_started) * 1000
+    stage_started = perf_counter()
+    require_current()
 
-    points = plane_points(request.plane, request.plane_offset, request.span, request.resolution)
-    vectors = sample_field(sources, points)
-    magnitudes = np.linalg.norm(vectors, axis=1)
+    if request.vector_plane:
+        points = plane_points(request.plane, request.plane_offset, request.span, request.resolution)
+        vectors = sample_field(sources, points)
+        magnitudes = np.linalg.norm(vectors, axis=1)
+    else:
+        points = np.empty((0, 3), dtype=float)
+        vectors = np.empty((0, 3), dtype=float)
+        magnitudes = np.empty((0,), dtype=float)
+    plane_ms = (perf_counter() - stage_started) * 1000
+    stage_started = perf_counter()
+    require_current()
+
+    line_cache_hit = False
+    lines: list[list[list[float]]] = []
+    if request.field_lines:
+        line_key = material_scene_key({
+            "material_scene": cache_key,
+            "span": request.span,
+            "tracer": "normalized-v1-24x90",
+        })
+        if cache_policy == "persistent":
+            cached_lines = get_field_lines(line_key)
+            if cached_lines is not None:
+                lines = cached_lines
+                line_cache_hit = True
+        if not line_cache_hit:
+            try:
+                lines = trace_lines(sources, request.magnets, request.span, should_cancel)
+            except SimulationCancelled as error:
+                raise HTTPException(status_code=409, detail="obsolete_simulation_request") from error
+            if cache_policy == "persistent" and not should_cancel():
+                put_field_lines(line_key, lines)
+    field_lines_ms = (perf_counter() - stage_started) * 1000
+    total_ms = (perf_counter() - total_started) * 1000
 
     return {
         "sensor_fields": sensor_fields,
@@ -399,8 +501,23 @@ def simulate(request: SimulationRequest):
             "vectors": vectors.tolist(),
             "magnitudes": magnitudes.tolist(),
         },
-        "lines": trace_lines(sources, request.magnets, request.span) if request.field_lines else [],
+        "lines": lines,
         "engine": f"Magpylib {magpy.__version__}",
         "soft_material_results": list(material_solution.body_results),
         "material_solver": material_solution.solver,
+        "diagnostics": {
+            "stages_ms": {
+                "build_sources": build_sources_ms,
+                "material": material_ms,
+                "sensors": sensors_ms,
+                "vector_plane": plane_ms,
+                "field_lines": field_lines_ms,
+                "total": total_ms,
+            },
+            "field_line_cache_hit": line_cache_hit,
+            "material_cache": material_cache_stats(),
+            "field_line_cache": field_line_cache_stats(),
+            "request_purpose": context.purpose,
+            "cache_policy": cache_policy,
+        },
     }

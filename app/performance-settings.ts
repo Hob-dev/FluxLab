@@ -10,6 +10,10 @@ export const DEFAULT_PERFORMANCE_SETTINGS: PerformanceSettings = {
   liveFieldLinesWhileDragging: false,
 };
 
+export const createSimulationClientId = (
+  randomUuid: () => string = () => crypto.randomUUID(),
+) => `fluxlab-${randomUuid()}`;
+
 export const normalizePerformanceSettings = (value: unknown): PerformanceSettings => {
   if (!value || typeof value !== "object") return { ...DEFAULT_PERFORMANCE_SETTINGS };
   const stored = value as Partial<PerformanceSettings>;

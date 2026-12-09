@@ -2,10 +2,12 @@ import type { Magnet, Sensor, Vec3 } from "./reference-benchmarks.ts";
 import type { SceneTransforms } from "./motion-simulation.ts";
 import type { DualHallSwitchState } from "./sensor-models.ts";
 import type { SoftMagneticBody } from "./soft-magnetic-materials.ts";
+import type { CadAssembly } from "./cad-assembly.ts";
 
 export type BenchmarkWorkspaceSnapshot = {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
+  cadAssemblies: CadAssembly[];
   sensors: Sensor[];
   selectedId: string;
   plane: "xy" | "xz" | "yz";
@@ -49,6 +51,7 @@ export function cloneBenchmarkWorkspace(state: BenchmarkWorkspaceSnapshot): Benc
       rotation: cloneVec3(body.rotation),
       dimensions: cloneVec3(body.dimensions),
     })),
+    cadAssemblies: structuredClone(state.cadAssemblies),
     sensors: state.sensors.map((sensor) => ({
       ...sensor,
       position: cloneVec3(sensor.position),

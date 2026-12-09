@@ -1,0 +1,5 @@
+# Isolated research environment only; do not replace backend/requirements.txt.
+warp-lang==1.19.0
+numpy==2.5.5
+scipy==1.18.1
+gmsh==4.15.2

@@ -17,11 +17,16 @@ import {
 import {
   normalizeProjectSoftBodies,
 } from "./soft-magnetic-materials.ts";
+import {
+  flattenCadBodies,
+  normalizeProjectCadAssemblies,
+} from "./cad-assembly.ts";
 import type { Magnet, Sensor } from "./reference-benchmarks.ts";
 import type { SceneTransforms } from "./motion-simulation.ts";
 import type { SoftMagneticBody } from "./soft-magnetic-materials.ts";
+import type { CadAssembly } from "./cad-assembly.ts";
 
-export const PROJECT_FILE_VERSION = 7;
+export const PROJECT_FILE_VERSION = 8;
 export const DEFAULT_TRANSLATION_SNAP_MM = 0.5;
 export const DEFAULT_ROTATION_SNAP_DEG = 5;
 export const DEFAULT_PROJECT_NAME = "Untitled";
@@ -36,6 +41,7 @@ export type FluxLabProjectFile = {
   savedAt?: string;
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
+  cadAssemblies: CadAssembly[];
   sensors: Sensor[];
   view: {
     plane: ProjectPlane;
@@ -61,6 +67,7 @@ type ProjectSource = {
   savedAt?: unknown;
   magnets?: unknown;
   softBodies?: unknown;
+  cadAssemblies?: unknown;
   sensors?: unknown;
   sensor?: unknown;
   sensorEnabled?: unknown;
@@ -96,7 +103,7 @@ export const normalizeProjectName = (value: unknown, fallback = DEFAULT_PROJECT_
     ? fallback.trim().replace(/\s+/g, " ")
     : DEFAULT_PROJECT_NAME;
   if (typeof value !== "string") return normalizedFallback.slice(0, MAX_PROJECT_NAME_LENGTH);
-  const withoutExtension = value.trim().replace(/\s+/g, " ").replace(/(?:\.fluxlab)?\.json$/i, "").trim();
+  const withoutExtension = value.trim().replace(/\s+/g, " ").replace(/(?:\.fluxlab(?:\.json)?|\.json)$/i, "").trim();
   return (withoutExtension || normalizedFallback).slice(0, MAX_PROJECT_NAME_LENGTH).trim() || DEFAULT_PROJECT_NAME;
 };
 
@@ -109,7 +116,7 @@ export const projectDownloadFileName = (projectName: string) => {
     .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "-")
     .replace(/[. ]+$/g, "")
     .trim();
-  return `${safeName || DEFAULT_PROJECT_NAME}.json`;
+  return `${safeName || DEFAULT_PROJECT_NAME}.fluxlab`;
 };
 
 export const normalizeProjectSavedAt = (value: unknown) => {
@@ -136,6 +143,7 @@ export function createFluxLabProject({
   savedAt,
   magnets,
   softBodies,
+  cadAssemblies = [],
   sensors,
   plane,
   planeOffset,
@@ -151,6 +159,7 @@ export function createFluxLabProject({
   savedAt?: string | null;
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
+  cadAssemblies?: CadAssembly[];
   sensors: Sensor[];
   plane: ProjectPlane;
   planeOffset: number;
@@ -167,6 +176,14 @@ export function createFluxLabProject({
   const projectSoftBodies = motionStarts
     ? objectsAtMotionFrame(softBodies, motionStarts, motionTargets, 1, motionSteps)
     : softBodies;
+  const startCadBodies = motionStarts
+    ? objectsAtMotionFrame(flattenCadBodies(cadAssemblies), motionStarts, motionTargets, 1, motionSteps)
+    : flattenCadBodies(cadAssemblies);
+  const cadBodyById = new Map(startCadBodies.map((body) => [body.id, body]));
+  const projectCadAssemblies = cadAssemblies.map((assembly) => ({
+    ...assembly,
+    bodies: assembly.bodies.map((body) => cadBodyById.get(body.id) ?? body),
+  }));
   const normalizedSavedAt = normalizeProjectSavedAt(savedAt);
   const normalizedProjectId = normalizeProjectId(projectId);
 
@@ -177,6 +194,7 @@ export function createFluxLabProject({
     ...(normalizedSavedAt ? { savedAt: normalizedSavedAt } : {}),
     magnets: projectMagnets,
     softBodies: projectSoftBodies,
+    cadAssemblies: projectCadAssemblies,
     sensors,
     view: {
       plane,
@@ -223,6 +241,7 @@ export function parseFluxLabProject(value: unknown, fallbackName = DEFAULT_PROJE
   });
 
   const importedSoftBodies = normalizeProjectSoftBodies(project);
+  const importedCadAssemblies = normalizeProjectCadAssemblies(project.cadAssemblies);
   const importedSensors = importedSensorRecords.map((record) => {
     const sensor = isRecord(record) ? record : {};
     const model = normalizeSensorModel(sensor.model);
@@ -247,7 +266,7 @@ export function parseFluxLabProject(value: unknown, fallbackName = DEFAULT_PROJE
   const view = isRecord(project.view) ? project.view : {};
   const motion = isRecord(project.motion) ? project.motion : {};
   const reference = isRecord(project.reference) ? project.reference : {};
-  const objects = [...importedMagnets, ...importedSoftBodies, ...importedSensors];
+  const objects = [...importedMagnets, ...importedSoftBodies, ...flattenCadBodies(importedCadAssemblies), ...importedSensors];
   const sourceVersion = Number(project.version);
   const savedAt = normalizeProjectSavedAt(project.savedAt);
   const projectId = normalizeProjectId(project.projectId);
@@ -259,6 +278,7 @@ export function parseFluxLabProject(value: unknown, fallbackName = DEFAULT_PROJE
     ...(savedAt ? { savedAt } : {}),
     magnets: importedMagnets,
     softBodies: importedSoftBodies,
+    cadAssemblies: importedCadAssemblies,
     sensors: importedSensors,
     view: {
       plane: normalizePlane(view.plane),

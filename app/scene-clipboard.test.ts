@@ -42,6 +42,14 @@ test("pasting does not mutate the clipboard source", () => {
   assert.deepEqual(magnetClipboard.target.position, [5, 6, 7]);
 });
 
+test("pasting a hinged magnet moves its pivot with both endpoints",()=>{
+  const src = structuredClone(magnetClipboard);
+  src.target.hinge={kind:"hinge",pivot:[3,2,1],axis:[0,1,0],angleDeg:12.5};
+  const copy=pasteSceneClipboard(src,"shifted",[],4);
+  assert.deepEqual(copy.target.hinge?.pivot,[7,2,1]);
+  assert.deepEqual(src.target.hinge.pivot,[3,2,1]);
+});
+
 test("a caller can cascade repeated pastes without changing rotation", () => {
   const pasted = pasteSceneClipboard(magnetClipboard, "magnet-third", [], 6);
   assert.deepEqual(pasted.object.position, [7, 2, 3]);

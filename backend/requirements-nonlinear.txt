@@ -1,0 +1,6 @@
+# Optional isolated CPU worker; do not install over backend/requirements.txt.
+magpylib==6.3.0
+magpylib-material-response==0.13.0
+ngsolve==6.2.2608
+numpy==2.5.5
+scipy==1.18.1

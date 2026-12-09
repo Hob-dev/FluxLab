@@ -1,4 +1,4 @@
-export type ShortcutAction = "copy" | "paste" | "addObject" | "deleteObject" | "quickSave";
+export type ShortcutAction = "copy" | "paste" | "addObject" | "deleteObject" | "quickSave" | "undo" | "redo";
 
 export type Keybind = {
   key: string;
@@ -13,7 +13,7 @@ export type KeybindSettings = Record<ShortcutAction, Keybind>;
 type KeyboardInput = Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">;
 
 const MODIFIER_KEYS = new Set(["Alt", "Control", "Meta", "Shift"]);
-const KEYBIND_STORAGE_VERSION = 4;
+const KEYBIND_STORAGE_VERSION = 5;
 const LEGACY_ADD_OBJECT_DEFAULT: Keybind = { key: "A", ctrl: true, alt: false, shift: true, meta: false };
 
 export const DEFAULT_KEYBINDS: KeybindSettings = {
@@ -22,6 +22,8 @@ export const DEFAULT_KEYBINDS: KeybindSettings = {
   addObject: { key: "A", ctrl: true, alt: false, shift: false, meta: false },
   deleteObject: { key: "D", ctrl: true, alt: false, shift: false, meta: false },
   quickSave: { key: "S", ctrl: true, alt: false, shift: false, meta: false },
+  undo: { key: "Z", ctrl: true, alt: false, shift: false, meta: false },
+  redo: { key: "Z", ctrl: true, alt: false, shift: true, meta: false },
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => (
@@ -39,6 +41,8 @@ export const cloneDefaultKeybinds = (): KeybindSettings => ({
   addObject: { ...DEFAULT_KEYBINDS.addObject },
   deleteObject: { ...DEFAULT_KEYBINDS.deleteObject },
   quickSave: { ...DEFAULT_KEYBINDS.quickSave },
+  undo: { ...DEFAULT_KEYBINDS.undo },
+  redo: { ...DEFAULT_KEYBINDS.redo },
 });
 
 export const keybindFromKeyboardEvent = (event: KeyboardInput): Keybind | null => {
@@ -95,13 +99,28 @@ const normalizeKeybind = (value: unknown, fallback: Keybind): Keybind => {
 
 export const normalizeKeybindSettings = (value: unknown): KeybindSettings => {
   const settings = isRecord(value) ? value : {};
-  const normalized = {
+  const normalized: KeybindSettings = {
     copy: normalizeKeybind(settings.copy, DEFAULT_KEYBINDS.copy),
     paste: normalizeKeybind(settings.paste, DEFAULT_KEYBINDS.paste),
     addObject: normalizeKeybind(settings.addObject, DEFAULT_KEYBINDS.addObject),
     deleteObject: normalizeKeybind(settings.deleteObject, DEFAULT_KEYBINDS.deleteObject),
     quickSave: normalizeKeybind(settings.quickSave, DEFAULT_KEYBINDS.quickSave),
+    undo: normalizeKeybind(settings.undo, DEFAULT_KEYBINDS.undo),
+    redo: normalizeKeybind(settings.redo, DEFAULT_KEYBINDS.redo),
   };
+  // Adding new defaults must not erase an older user's custom Ctrl+Z binding.
+  for (const action of ["undo", "redo"] as const) {
+    if (settings[action] !== undefined) continue;
+    const used = (binding: Keybind) => Object.entries(normalized).some(([other, value]) => other !== action && keybindsEqual(binding, value));
+    if (used(normalized[action])) {
+      const alternatives: Keybind[] = [
+        { key: "Z", ctrl: true, alt: true, shift: action === "redo", meta: false },
+        { key: "Y", ctrl: true, alt: action === "undo", shift: false, meta: false },
+        { key: action === "undo" ? "F11" : "F12", ctrl: true, alt: true, shift: true, meta: false },
+      ];
+      normalized[action] = alternatives.find((binding) => !used(binding)) ?? normalized[action];
+    }
+  }
   const bindings = Object.values(normalized);
   if (bindings.some((binding, index) => bindings.slice(index + 1).some((other) => keybindsEqual(binding, other)))) {
     return cloneDefaultKeybinds();
@@ -110,7 +129,7 @@ export const normalizeKeybindSettings = (value: unknown): KeybindSettings => {
 };
 
 export const normalizeStoredKeybindSettings = (value: unknown): KeybindSettings => {
-  if (isRecord(value) && value.version === KEYBIND_STORAGE_VERSION) {
+  if (isRecord(value) && (value.version === KEYBIND_STORAGE_VERSION || value.version === 4)) {
     return normalizeKeybindSettings(value.bindings);
   }
   const legacyBindings = isRecord(value) && isRecord(value.bindings) ? value.bindings : value;

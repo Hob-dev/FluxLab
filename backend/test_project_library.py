@@ -49,6 +49,29 @@ class GitHubProjectLibraryTests(TestCase):
             "motion": {"steps": 20, "targets": {}},
         }
 
+    @classmethod
+    def cad_project(cls, position: float = 0) -> dict:
+        project = cls.project()
+        project["version"] = 8
+        project["cadAssemblies"] = [{
+            "id": "cad-assembly-1",
+            "name": "Fixture",
+            "bodies": [{
+                "id": "cad-body-1",
+                "name": "Imported magnet",
+                "position": [position, 0, 0],
+                "surfaceMesh": {
+                    "vertices": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                    "triangles": [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+                },
+                "physicsMeshes": {
+                    "preview": {"vertices": [[0, 0, 0]], "tetrahedra": [], "cellCount": 0},
+                    "refined": {"vertices": [[0, 0, 0]], "tetrahedra": [], "cellCount": 0},
+                },
+            }],
+        }]
+        return project
+
     def test_repository_normalization_accepts_github_urls_and_rejects_paths(self):
         self.assertEqual(normalize_repository("https://github.com/Hob-dev/FluxLab-Projects.git"), "Hob-dev/FluxLab-Projects")
         self.assertEqual(normalize_repository("git@github.com:Hob-dev/FluxLab-Projects.git"), "Hob-dev/FluxLab-Projects")
@@ -96,6 +119,26 @@ class GitHubProjectLibraryTests(TestCase):
         self.assertEqual(len(self.library.history("project-1234")), 2)
         self.assertEqual(self.library.restore("project-1234", first["commit"][:12])["name"], "Cluster")
         self.assertEqual(self.library.read_project("project-1234")["name"], "NewCluster")
+
+    def test_cad_mesh_assets_are_content_addressed_and_rehydrated_across_history(self):
+        first = self.library.checkpoint("project-1234", "CAD Cluster", self.cad_project(), push=True)
+        duplicate = self.library.checkpoint("project-1234", "CAD Cluster", self.cad_project(), push=True)
+        second = self.library.checkpoint("project-1234", "CAD Cluster", self.cad_project(2.5), push=True)
+
+        project_directory = self.repository_path / "projects" / "project-1234"
+        stored = json.loads((project_directory / "CAD Cluster.json").read_text())
+        stored_body = stored["cadAssemblies"][0]["bodies"][0]
+        assets = list((project_directory / "assets").glob("*.cadmesh.json"))
+        self.assertTrue(first["created"])
+        self.assertFalse(duplicate["created"])
+        self.assertTrue(second["created"])
+        self.assertEqual(len(assets), 1)
+        self.assertIn("meshAsset", stored_body)
+        self.assertNotIn("surfaceMesh", stored_body)
+        self.assertEqual(self.library.read_project("project-1234")["cadAssemblies"][0]["bodies"][0]["position"], [2.5, 0, 0])
+        restored_body = self.library.restore("project-1234", first["commit"][:12])["cadAssemblies"][0]["bodies"][0]
+        self.assertEqual(restored_body["position"], [0, 0, 0])
+        self.assertEqual(len(restored_body["surfaceMesh"]["triangles"]), 4)
 
     def test_legacy_canonical_filename_migrates_on_the_next_save(self):
         project_directory = self.repository_path / "projects" / "project-1234"

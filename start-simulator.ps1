@@ -7,6 +7,22 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
+function Find-NodeExecutable {
+  $command = Get-Command node.exe -ErrorAction SilentlyContinue
+  if ($command) { return $command.Source }
+  $runtimeRoot = "C:\Program Files\WindowsApps"
+  if (Test-Path $runtimeRoot) {
+    $candidate = Get-ChildItem -LiteralPath $runtimeRoot -Directory -Filter "OpenAI.CodexPrimaryRuntime*" -ErrorAction SilentlyContinue |
+      Sort-Object Name -Descending |
+      ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter node.exe -ErrorAction SilentlyContinue | Select-Object -First 1 } |
+      Select-Object -First 1
+    if ($candidate) { return $candidate.FullName }
+  }
+  throw "Node.js 22 or newer is required to start FluxLab."
+}
+
+$nodeExecutable = Find-NodeExecutable
+
 function Get-PortOwner([int]$Port) {
   $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $listener) { return $null }
@@ -102,12 +118,16 @@ if (-not (Test-Path $requirementsStamp) -or (Get-Content $requirementsStamp -Raw
   Set-Content -Path $requirementsStamp -Value $requirementsHash -NoNewline
 }
 
-if (-not (Test-Path "node_modules")) { npm ci }
+if (-not (Test-Path "node_modules")) {
+  $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+  if (-not $npm) { throw "FluxLab dependencies are missing and npm is not available." }
+  & $npm.Source ci
+}
 if ($Mode -eq "Production") {
   $frontendHash = Get-InputHash @("app", "public", "build", "worker", "scripts", ".openai\hosting.json", "package.json", "package-lock.json", "vite.config.ts", "tsconfig.json")
   $buildStamp = ".vinext\.fluxlab-production.sha256"
   if (-not (Test-Path "dist\client") -or -not (Test-Path $buildStamp) -or (Get-Content $buildStamp -Raw).Trim() -ne $frontendHash) {
-    npm run build
+    & $nodeExecutable "node_modules\vinext\dist\cli.js" build
     New-Item -ItemType Directory -Force ".vinext" | Out-Null
     Set-Content -Path $buildStamp -Value $frontendHash -NoNewline
   }
@@ -124,19 +144,17 @@ $webCommand = if ($Mode -eq "Development") { "dev" } else { "start" }
 $startedWeb = $null
 if (-not $webHealthy) {
   $vinextCli = Join-Path $root "node_modules\vinext\dist\cli.js"
-  $nodeExecutable = (& npx.cmd -y node@22 -p "process.execPath").Trim()
-  if (-not (Test-Path $nodeExecutable)) { throw "Could not resolve the Node 22 executable." }
   $webArguments = if ($Mode -eq "Development") {
-    @($vinextCli, $webCommand, "--host", "127.0.0.1", "--port", "3000")
+    @(('"{0}"' -f $vinextCli), $webCommand, "--host", "127.0.0.1", "--port", "3000")
   } else {
-    @((Join-Path $root "scripts\fluxlab-production-server.mjs"))
+    @('"{0}"' -f (Join-Path $root "scripts\fluxlab-production-server.mjs"))
   }
   $startedWeb = Start-Process -FilePath $nodeExecutable `
     -ArgumentList $webArguments `
     -WorkingDirectory $root -WindowStyle Hidden -PassThru
 }
 
-$deadline = [DateTime]::UtcNow.AddSeconds(5)
+$deadline = [DateTime]::UtcNow.AddSeconds(15)
 do {
   $apiHealthy = Test-Http "http://127.0.0.1:8000/api/health"
   $webHealthy = Test-Http "http://127.0.0.1:3000/"
@@ -147,7 +165,7 @@ do {
 if (-not ($apiHealthy -and $webHealthy)) {
   if ($startedWeb) { Stop-Process -Id $startedWeb.Id -Force -ErrorAction SilentlyContinue }
   if ($startedApi) { Stop-Process -Id $startedApi.Id -Force -ErrorAction SilentlyContinue }
-  throw "FluxLab did not become healthy within five seconds."
+  throw "FluxLab did not become healthy within fifteen seconds."
 }
 
 Write-Host "FluxLab $Mode mode is ready at http://127.0.0.1:3000"

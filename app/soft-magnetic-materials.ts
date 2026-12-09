@@ -1,7 +1,7 @@
 import catalog from "../data/soft-magnetic-materials.json" with { type: "json" };
 import type { Vec3 } from "./reference-benchmarks";
 
-export type SoftMaterialValidity = "valid" | "near_limit" | "outside_linear_model";
+export type SoftMaterialValidity = "valid" | "near_limit" | "outside_linear_model" | "outside_characterized_curve";
 
 export type SoftMagneticMaterial = {
   id: string;

@@ -3,6 +3,9 @@
 # dependencies
 /node_modules
 /.venv/
+/.venv-material-validation/
+/.venv-gpu-validation/
+/.venv-warp-validation/
 __pycache__/
 *.py[cod]
 /.pnp
@@ -39,8 +42,12 @@ yarn-error.log*
 
 # typescript
 next-env.d.ts
+*.tsbuildinfo
 /dist/
+/.tmp/
 /.wrangler/
 /outputs/
 /work/
 /performance/latest-backend-profile.json
+/public/assets/recovered-cpu-test-*.json
+/public/assets/recovered-*.json

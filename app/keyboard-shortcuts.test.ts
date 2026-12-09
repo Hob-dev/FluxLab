@@ -29,6 +29,10 @@ test("default scene shortcuts include copy, paste, add, delete, and quick save",
   assert.equal(formatKeybind(defaults.addObject), "Ctrl + A");
   assert.equal(formatKeybind(defaults.deleteObject), "Ctrl + D");
   assert.equal(formatKeybind(defaults.quickSave), "Ctrl + S");
+  assert.equal(formatKeybind(defaults.undo), "Ctrl + Z");
+  assert.equal(formatKeybind(defaults.redo), "Ctrl + Shift + Z");
+  assert.equal(keybindMatches(keyboardEvent("z", { ctrlKey: true }), defaults.undo), true);
+  assert.equal(keybindMatches(keyboardEvent("Z", { ctrlKey: true, shiftKey: true }), defaults.redo), true);
   assert.equal(keybindMatches(keyboardEvent("c", { ctrlKey: true }), defaults.copy), true);
   assert.equal(keybindMatches(keyboardEvent("v", { ctrlKey: true }), defaults.paste), true);
   assert.equal(keybindMatches(keyboardEvent("a", { ctrlKey: true }), defaults.addObject), true);
@@ -68,6 +72,8 @@ test("older stored settings receive the new add-object default without changing 
     addObject: { key: "A", ctrl: true, alt: false, shift: false, meta: false },
     deleteObject: { key: "D", ctrl: true, alt: false, shift: false, meta: false },
     quickSave: { key: "S", ctrl: true, alt: false, shift: false, meta: false },
+    undo: { key: "Z", ctrl: true, alt: false, shift: false, meta: false },
+    redo: { key: "Z", ctrl: true, alt: false, shift: true, meta: false },
   });
 });
 
@@ -81,8 +87,20 @@ test("stored settings migrate the former add-object default once but preserve la
   };
   assert.equal(formatKeybind(normalizeStoredKeybindSettings(formerDefaults).addObject), "Ctrl + A");
   assert.equal(formatKeybind(normalizeStoredKeybindSettings({ version: 2, bindings: formerDefaults }).addObject), "Ctrl + A");
-  assert.equal(formatKeybind(normalizeStoredKeybindSettings(keybindStorageValue(formerDefaults)).addObject), "Ctrl + Shift + A");
-  assert.equal(isCurrentKeybindStorage(keybindStorageValue(formerDefaults)), true);
+  const current = keybindStorageValue({ ...cloneDefaultKeybinds(), ...formerDefaults });
+  assert.equal(formatKeybind(normalizeStoredKeybindSettings(current).addObject), "Ctrl + Shift + A");
+  assert.equal(isCurrentKeybindStorage(current), true);
+});
+
+test("version-four shortcuts gain undo/redo without overwriting custom bindings", () => {
+  const migrated = normalizeStoredKeybindSettings({ version: 4, bindings: {
+    copy: { key: "Z", ctrl: true }, addObject: { key: "A", ctrl: true, shift: true },
+  } });
+  assert.equal(formatKeybind(migrated.copy), "Ctrl + Z");
+  assert.equal(formatKeybind(migrated.addObject), "Ctrl + Shift + A");
+  assert.equal(formatKeybind(migrated.undo), "Ctrl + Alt + Z");
+  assert.equal(formatKeybind(migrated.redo), "Ctrl + Shift + Z");
+  assert.equal(isCurrentKeybindStorage({version: 4}), false);
 });
 
 test("version-three settings receive delete and quick-save defaults", () => {

@@ -36,6 +36,7 @@ const workspace = (): BenchmarkWorkspaceSnapshot => ({
     notes: "fixture",
     visible: true,
   }],
+  cadAssemblies: [],
   sensors: [{
     id: "sensor-1",
     name: "Original sensor",

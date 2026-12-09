@@ -3,9 +3,10 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Callable
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 COMMIT_PATTERN = re.compile(r"^[0-9a-fA-F]{7,40}$")
+CAD_MESH_ASSET_PATTERN = re.compile(r"^assets/[0-9a-f]{64}\.cadmesh\.json$")
 WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{index}" for index in range(1, 10)),
@@ -332,6 +334,87 @@ class GitHubProjectLibrary:
         return comparable
 
     @staticmethod
+    def _externalize_cad_meshes(project: dict[str, Any], project_directory: Path) -> dict[str, Any]:
+        """Store immutable CAD meshes once and leave content-addressed refs in project JSON."""
+        externalized = deepcopy(project)
+        assemblies = externalized.get("cadAssemblies")
+        if not isinstance(assemblies, list):
+            return externalized
+
+        referenced: set[str] = set()
+        assets_directory = project_directory / "assets"
+        for assembly in assemblies:
+            if not isinstance(assembly, dict) or not isinstance(assembly.get("bodies"), list):
+                continue
+            for body in assembly["bodies"]:
+                if not isinstance(body, dict):
+                    continue
+                surface = body.get("surfaceMesh")
+                physics = body.get("physicsMeshes")
+                if isinstance(surface, dict) and isinstance(physics, dict):
+                    payload = {"surfaceMesh": surface, "physicsMeshes": physics}
+                    encoded = json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                    digest = sha256(encoded).hexdigest()
+                    reference = f"assets/{digest}.cadmesh.json"
+                    asset_path = project_directory / reference
+                    asset_path.parent.mkdir(parents=True, exist_ok=True)
+                    if not asset_path.exists() or asset_path.read_bytes() != encoded:
+                        temporary = asset_path.with_suffix(".tmp")
+                        temporary.write_bytes(encoded)
+                        temporary.replace(asset_path)
+                    body.pop("surfaceMesh", None)
+                    body.pop("physicsMeshes", None)
+                    body["meshAsset"] = reference
+                else:
+                    reference = body.get("meshAsset")
+                if isinstance(reference, str) and CAD_MESH_ASSET_PATTERN.fullmatch(reference):
+                    referenced.add(reference)
+
+        if assets_directory.exists():
+            for asset_path in assets_directory.glob("*.cadmesh.json"):
+                relative = asset_path.relative_to(project_directory).as_posix()
+                if relative not in referenced:
+                    asset_path.unlink()
+            if not any(assets_directory.iterdir()):
+                assets_directory.rmdir()
+        return externalized
+
+    @staticmethod
+    def _hydrate_cad_meshes(
+        project: dict[str, Any],
+        load_asset: Callable[[str], str],
+    ) -> dict[str, Any]:
+        hydrated = deepcopy(project)
+        assemblies = hydrated.get("cadAssemblies")
+        if not isinstance(assemblies, list):
+            return hydrated
+        for assembly in assemblies:
+            if not isinstance(assembly, dict) or not isinstance(assembly.get("bodies"), list):
+                continue
+            for body in assembly["bodies"]:
+                if not isinstance(body, dict) or "surfaceMesh" in body:
+                    continue
+                reference = body.get("meshAsset")
+                if not isinstance(reference, str) or not CAD_MESH_ASSET_PATTERN.fullmatch(reference):
+                    raise ProjectLibraryError("A saved CAD body has an invalid mesh-asset reference.")
+                try:
+                    payload = json.loads(load_asset(reference))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ProjectLibraryError("A saved CAD mesh asset is missing or damaged.") from exc
+                if not isinstance(payload, dict) or not isinstance(payload.get("surfaceMesh"), dict) or not isinstance(payload.get("physicsMeshes"), dict):
+                    raise ProjectLibraryError("A saved CAD mesh asset has an invalid structure.")
+                body["surfaceMesh"] = payload["surfaceMesh"]
+                body["physicsMeshes"] = payload["physicsMeshes"]
+                body.pop("meshAsset", None)
+        return hydrated
+
+    @staticmethod
     def _head_commit(repository_path: Path) -> str | None:
         head = GitHubProjectLibrary._run(
             ["git", "rev-parse", "HEAD"], cwd=repository_path, check=False
@@ -359,6 +442,8 @@ class GitHubProjectLibrary:
             candidate = deepcopy(project)
             candidate["projectId"] = project_id
             candidate["name"] = normalized_name
+            project_path.parent.mkdir(parents=True, exist_ok=True)
+            candidate = self._externalize_cad_meshes(candidate, project_path.parent)
             path_status = self._run(
                 ["git", "status", "--porcelain", "--", relative_directory.as_posix()],
                 cwd=repository_path,
@@ -380,7 +465,6 @@ class GitHubProjectLibrary:
 
             saved_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             candidate["savedAt"] = saved_at
-            project_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = project_path.with_suffix(".tmp")
             temporary.write_text(
                 json.dumps(candidate, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -498,8 +582,18 @@ class GitHubProjectLibrary:
         current = self._current_project_file(repository_path, validate_project_id(project_id))
         if current is None:
             raise ProjectLibraryError("That project does not exist in the connected repository.")
-        _, project = current
-        return project
+        project_path, project = current
+        project_directory = project_path.parent.resolve()
+
+        def load_asset(reference: str) -> str:
+            asset_path = (project_directory / reference).resolve()
+            try:
+                asset_path.relative_to(project_directory)
+            except ValueError as exc:  # pragma: no cover - regex already excludes traversal
+                raise ProjectLibraryError("A CAD mesh asset resolves outside its project directory.") from exc
+            return asset_path.read_text(encoding="utf-8")
+
+        return self._hydrate_cad_meshes(project, load_asset)
 
     def _project_at_commit(self, repository_path: Path, project_id: str, commit: str) -> dict[str, Any]:
         relative_directory = self._project_relative_directory(project_id).as_posix()
@@ -507,7 +601,7 @@ class GitHubProjectLibrary:
             ["git", "ls-tree", "-r", "--name-only", commit, "--", relative_directory],
             cwd=repository_path,
         )
-        candidates: list[tuple[int, str, dict[str, Any]]] = []
+        candidates: list[tuple[int, str, str, dict[str, Any]]] = []
         for relative in tree.stdout.splitlines():
             path = Path(relative)
             if path.suffix.lower() != ".json" or path.parent.as_posix() != relative_directory:
@@ -523,11 +617,18 @@ class GitHubProjectLibrary:
             priority = (2 if project.get("projectId") == project_id else 0) + (
                 2 if path.name == expected_name else 0
             ) + (1 if path.name == "project.fluxlab.json" else 0)
-            candidates.append((priority, path.name.casefold(), project))
+            candidates.append((priority, path.name.casefold(), relative, project))
         if not candidates:
             raise ProjectLibraryError("The selected Git version does not contain a valid FluxLab project.")
         candidates.sort(key=lambda item: (-item[0], item[1]))
-        return candidates[0][2]
+        _, _, project_relative, project = candidates[0]
+        project_directory = Path(project_relative).parent.as_posix()
+
+        def load_asset(reference: str) -> str:
+            shown = self._run(["git", "show", f"{commit}:{project_directory}/{reference}"], cwd=repository_path)
+            return shown.stdout
+
+        return self._hydrate_cad_meshes(project, load_asset)
 
     def restore(self, project_id: str, commit: str) -> dict[str, Any]:
         if not COMMIT_PATTERN.fullmatch(commit):

@@ -1,0 +1,7 @@
+# Isolated only: do not install over FluxLab's pinned .venv runtime.
+magpylib==6.3.0
+magpylib-material-response[fem]==0.13.0
+ngsolve==6.2.2608
+gmsh==4.15.2
+numpy==2.5.5
+scipy==1.18.1

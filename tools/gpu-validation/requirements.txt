@@ -1,0 +1,4 @@
+# Experimental only: never install over FluxLab's live .venv.
+-r ../analysis/material-validation-requirements.txt
+cupy-cuda12x[ctk]==14.2.0
+nvmath-python[cu12]==1.0.1

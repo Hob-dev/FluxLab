@@ -1,0 +1,11 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "script",
+  "author": "FluxLab",
+  "description": {
+    "": "Exports every solid body in the active Fusion design as a millimetre STL plus geometry metadata for FluxLab."
+  },
+  "version": "1.0.0",
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}

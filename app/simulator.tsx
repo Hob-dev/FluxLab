@@ -3,7 +3,8 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Grid, Line, OrbitControls, TransformControls } from "@react-three/drei";
 import * as THREE from "three";
-import { ChangeEvent, FormEvent, memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { sceneEulerRadians } from "./scene-rotation";
+import { ChangeEvent, FormEvent, memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   calculateCt130,
   calculateDrv5055,
@@ -65,6 +66,8 @@ import {
   MAX_MOTION_STEPS,
   MIN_MOTION_STEPS,
   normalizeMotionSteps,
+  transformAlongHinge,
+  rotationOnAxis,
 } from "./motion-simulation";
 import {
   applySoftMaterial,
@@ -102,6 +105,7 @@ import {
   projectNameFromFileName,
 } from "./project-file";
 import type { FluxLabProjectState } from "./project-file";
+import { decodeFluxLabProjectFile, encodeFluxLabProject } from "./project-package";
 import {
   checkpointProject,
   connectProjectLibrary,
@@ -130,19 +134,36 @@ import {
 } from "./keyboard-shortcuts";
 import type { KeybindSettings, ShortcutAction } from "./keyboard-shortcuts";
 import { buildProjectVersionRows } from "./project-version-history";
+import { createSceneHistory, recordSceneHistory, redoSceneHistory, undoSceneHistory } from "./scene-history";
+import type { SceneHistory, SceneHistorySnapshot } from "./scene-history";
 import { cloneSceneClipboard, pasteSceneClipboard } from "./scene-clipboard";
 import type { SceneClipboard } from "./scene-clipboard";
 import { fieldArrowTransform } from "./field-arrows";
 import {
+  createSimulationClientId,
   DEFAULT_PERFORMANCE_SETTINGS,
   readPerformanceSettings,
   writePerformanceSettings,
 } from "./performance-settings";
+import {
+  applyCadMagnetMaterial,
+  applyCadSoftMaterial,
+  applyCadStructuralMaterial,
+  cadBodyColor,
+  CAD_STRUCTURAL_MATERIALS,
+  flattenCadBodies,
+  parseCadImportResponse,
+  removeCadBody,
+  updateCadBody,
+} from "./cad-assembly";
+import type { CadAssembly, CadBody, CadBodyRole } from "./cad-assembly";
+import { continuousLoadAngles, defaultLoadSettings, frameLoad, studyTargets, type LoadRequest, type LoadRow, type LoadSample, type LoadSettings } from "./motion-load";
+import { MotionLoadResults } from "./motion-load-results";
 
 type PlaneData = { points: Vec3[]; vectors: Vec3[]; magnitudes: number[] };
 type FluxLabTheme = "light" | "dark";
 type SettingsTab = "general" | "viewport" | "keybinds" | "history";
-type AddObjectKind = "cylinder" | "cuboid" | "soft-body" | "sensor";
+type AddObjectKind = "cylinder" | "cuboid" | "soft-body" | "sensor" | "cad";
 type SimulationPurpose = "live" | "motion" | "refine" | "benchmark" | "validation";
 type SimulationRequestContext = { client_id: string; sequence: number; purpose: SimulationPurpose; run_id: string };
 type SensorField = {
@@ -152,6 +173,7 @@ type SensorField = {
   channel_fields?: Array<{ local: Vec3; global: Vec3; sample_position: Vec3 }>;
 };
 type Simulation = {
+  motion_load?: LoadSample;
   sensor_fields: Record<string, SensorField>;
   plane: PlaneData;
   lines: Vec3[][];
@@ -164,9 +186,19 @@ type Simulation = {
     peak_polarization_t: number;
     saturation_ratio: number;
     validity: SoftMaterialValidity;
+    response_model?: { mode: "nonlinear_bh" | "linear_fem" };
+    curve_coverage_exceeded_fraction?: number | null;
+    curve_coverage_exceeded_volume_fraction?: number | null;
+    volume_quadrature_audit?: { maximum_h_am: number; curve_last_h_am: number | null };
+    mesh_volume_mm3?: number;
+    cad_volume_mm3?: number | null;
+    mesh_volume_error_relative?: number | null;
+    mesh_volume_check?: "pass" | "fail" | "unavailable";
+    convergence_status?: "not_checked";
   }>;
   material_solver: {
-    mode: "permanent_only" | "linear_material_response";
+    qualification?: string;
+    mode: "permanent_only" | "linear_material_response" | "cpu_fem";
     quality: "preview" | "refined";
     cell_count: number;
     solve_ms: number;
@@ -195,19 +227,23 @@ declare global {
 }
 
 type MotionFrame = {
+  loadRow?: LoadRow;
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
+  cadBodies: CadBody[];
   sensors: Sensor[];
   simulation: Simulation;
 };
 
-const API = "http://127.0.0.1:8000";
+const API = process.env.NEXT_PUBLIC_FLUXLAB_API ?? "http://127.0.0.1:8000";
 const SHORTCUT_LABELS: Record<ShortcutAction, string> = {
   copy: "Copy",
   paste: "Paste",
   addObject: "Add object",
   deleteObject: "Delete object",
   quickSave: "Quick save",
+  undo: "Undo",
+  redo: "Redo",
 };
 const ADD_OBJECT_OPTIONS: Array<{
   kind: AddObjectKind;
@@ -219,6 +255,7 @@ const ADD_OBJECT_OPTIONS: Array<{
   { kind: "cuboid", mark: "◆", title: "Cuboid magnet", description: "Add a rectangular permanent magnet polarized along local Z." },
   { kind: "soft-body", mark: "▰", title: "Soft magnetic plate", description: "Add a rectangular induced-magnetization material body." },
   { kind: "sensor", mark: "⊹", title: "Sensor probe", description: "Add an independently positioned Hall or TMR sensor." },
+  { kind: "cad", mark: "⬡", title: "Fusion / STEP assembly", description: "Import a STEP part or assembly, then assign magnetic roles and materials." },
 ];
 const DISCONNECTED_PROJECT_LIBRARY: ProjectLibraryStatus = {
   connected: false,
@@ -241,8 +278,10 @@ const simulationFailureMessage = (context: string, cause: unknown) => {
 };
 
 async function requestSimulation({
+  motionLoad,
   magnets,
   softBodies,
+  cadBodies,
   sensors,
   plane,
   planeOffset,
@@ -253,8 +292,10 @@ async function requestSimulation({
   requestContext,
   useMechanicalSensorOffsets = true,
 }: {
+  motionLoad?: LoadRequest;
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
+  cadBodies: CadBody[];
   sensors: Sensor[];
   plane: "xy" | "xz" | "yz";
   planeOffset: number;
@@ -270,8 +311,36 @@ async function requestSimulation({
     headers: { "Content-Type": "application/json" },
     signal,
     body: JSON.stringify({
+      motion_load: motionLoad,
       magnets,
       soft_bodies: softBodies,
+      cad_bodies: cadBodies
+        .filter((body) => body.visible && (body.role === "permanent_magnet" || body.role === "soft_magnetic"))
+        .map((body) => {
+          const physicsMesh = body.physicsMeshes[quality];
+          return {
+            id: body.id,
+            sourceId: body.sourceId,
+            name: body.name,
+            role: body.role,
+            position: body.position,
+            rotation: body.rotation,
+            visible: body.visible,
+            boundsDimensions: body.boundsMm.dimensions,
+            // Legacy CAD records may have 0 for an unknown volume. Omit that
+            // optional diagnostic rather than rejecting otherwise valid scenes.
+            cadVolumeMm3: body.volumeMm3 > 0 ? body.volumeMm3 : undefined,
+            surfaceVertices: body.surfaceMesh.vertices,
+            surfaceTriangles: body.surfaceMesh.triangles,
+            solverGeometry: body.solverGeometry,
+            physicsVertices: body.role === "soft_magnetic" ? physicsMesh.vertices : [],
+            tetrahedra: body.role === "soft_magnetic" ? physicsMesh.tetrahedra : [],
+            remanence: body.magnet.remanence,
+            polarity: body.magnet.polarity,
+            magnetizationDirection: body.magnet.magnetizationDirection,
+            ...body.softMaterial,
+          };
+        }),
       sensors: sensors.map((sensor) => {
         const definition = resolveSensorDefinition(sensor.model, sensor.packageVariant);
         return {
@@ -292,7 +361,9 @@ async function requestSimulation({
   });
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(detail || `Physics service returned ${response.status}`);
+    let message = detail;
+    try { const parsed=JSON.parse(detail); if (typeof parsed.detail==="string") message=parsed.detail; } catch { /* non-JSON error */ }
+    throw new Error(message || `Physics service returned ${response.status}`);
   }
   return response.json() as Promise<Simulation>;
 }
@@ -304,6 +375,13 @@ async function cancelSimulationRun(clientId: string, runId: string) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ client_id: clientId, run_id: runId }),
   }).catch(() => undefined);
+}
+
+type SceneSimulationController = AbortController & { runId?: string };
+
+function abortSceneSimulation(controller: SceneSimulationController | null, clientId: string) {
+  controller?.abort();
+  if (controller?.runId) void cancelSimulationRun(clientId, controller.runId);
 }
 
 const initialMagnets: Magnet[] = [
@@ -356,7 +434,7 @@ function PoleMagnet({ magnet, selected, transformEnabled, onSelect, onTransform,
 }) {
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
-  const rotation = magnet.rotation.map((v) => THREE.MathUtils.degToRad(v)) as Vec3;
+  const rotation = sceneEulerRadians(magnet.rotation);
   const body = magnet.shape === "cylinder" ? (
     <group rotation={[Math.PI / 2, 0, 0]}>
       <mesh position={[0, magnet.dimensions[1] * scale / 4, 0]} onClick={(e) => { e.stopPropagation(); onSelect(); }}>
@@ -434,7 +512,7 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
   const dimensions = body.dimensions.map((value) => value * scale) as Vec3;
-  const rotation = body.rotation.map((value) => THREE.MathUtils.degToRad(value)) as Vec3;
+  const rotation = sceneEulerRadians(body.rotation);
   const [dx, dy, dz] = dimensions;
   const nx = meshDivisions?.[0];
   const ny = meshDivisions?.[1];
@@ -520,6 +598,83 @@ function SoftPlateModel({ body, selected, transformEnabled, meshDivisions, showM
   );
 }
 
+function CadBodyModel({ body, selected, transformEnabled, onSelect, onTransform, onDraggingChange, transformMode, translationSnapMm, rotationSnapDeg }: {
+  body: CadBody;
+  selected: boolean;
+  transformEnabled: boolean;
+  onSelect: () => void;
+  onTransform: (position: Vec3, rotation: Vec3) => void;
+  onDraggingChange: (dragging: boolean) => void;
+  transformMode: "translate" | "rotate";
+  translationSnapMm: number;
+  rotationSnapDeg: number;
+}) {
+  const group = useRef<THREE.Group>(null);
+  const scale = 0.001;
+  const rotation = sceneEulerRadians(body.rotation);
+  const geometry = useMemo(() => {
+    const next = new THREE.BufferGeometry();
+    next.setAttribute("position", new THREE.Float32BufferAttribute(
+      body.surfaceMesh.vertices.flatMap((vertex) => vertex.map((component) => component * scale)),
+      3,
+    ));
+    next.setIndex(body.surfaceMesh.triangles.flat());
+    next.computeVertexNormals();
+    next.computeBoundingSphere();
+    return next;
+  }, [body.surfaceMesh]);
+  useEffect(() => () => geometry.dispose(), [geometry]);
+  const selectionGeometry = useMemo(() => selected ? new THREE.EdgesGeometry(geometry, 28) : null, [geometry, selected]);
+  useEffect(() => () => selectionGeometry?.dispose(), [selectionGeometry]);
+  const materialColor = cadBodyColor(body);
+  const content = (
+    <group
+      ref={group}
+      position={body.position.map((value) => value * scale) as Vec3}
+      rotation={rotation}
+      visible={body.visible && body.role !== "ignored"}
+    >
+      <mesh geometry={geometry} onClick={(event) => { event.stopPropagation(); onSelect(); }}>
+        <meshStandardMaterial
+          color={materialColor}
+          metalness={body.role === "soft_magnetic" ? 0.5 : body.role === "nonmagnetic" ? 0.08 : 0.24}
+          roughness={body.role === "permanent_magnet" ? 0.42 : 0.58}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+      {selectionGeometry && <lineSegments geometry={selectionGeometry} renderOrder={25}>
+        <lineBasicMaterial color="#18a978" depthTest={false} />
+      </lineSegments>}
+    </group>
+  );
+
+  if (!selected || !transformEnabled || body.role === "ignored") return content;
+  return <>
+    {content}
+    <TransformControls
+      object={group}
+      mode={transformMode}
+      size={1.05}
+      translationSnap={translationSnapMm * scale}
+      rotationSnap={THREE.MathUtils.degToRad(rotationSnapDeg)}
+      onMouseDown={() => onDraggingChange(true)}
+      onMouseUp={() => onDraggingChange(false)}
+      onObjectChange={() => {
+        const position = group.current?.position;
+        const nextRotation = group.current?.rotation;
+        if (position && nextRotation) onTransform(
+          [position.x / scale, position.y / scale, position.z / scale],
+          [
+            THREE.MathUtils.radToDeg(nextRotation.x),
+            THREE.MathUtils.radToDeg(nextRotation.y),
+            THREE.MathUtils.radToDeg(nextRotation.z),
+          ],
+        );
+      }}
+    />
+  </>;
+}
+
 const SENSITIVE_AXIS_COLORS: Record<SensorSensitiveAxis, string> = {
   x: "#ff6257",
   y: "#25c873",
@@ -574,7 +729,7 @@ function SensorModel({ sensor, selected, transformEnabled, onSelect, onTransform
 }) {
   const group = useRef<THREE.Group>(null);
   const scale = 0.001;
-  const rotation = sensor.rotation.map((v) => THREE.MathUtils.degToRad(v)) as Vec3;
+  const rotation = sceneEulerRadians(sensor.rotation);
   const definition = resolveSensorDefinition(sensor.model, sensor.packageVariant);
   const body = definition.bodyMm.map((v) => v * scale) as Vec3;
   const sensingOffsets = (definition.sensingOffsetsMm ?? [definition.sensingOffsetMm])
@@ -731,9 +886,10 @@ function ViewportDiagnostics() {
   return null;
 }
 
-const MagneticScene = memo(function MagneticScene({ magnets, softBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onSensorMove, onSensorRotate, onDraggingChange, transformMode, transformLocked, translationSnapMm, rotationSnapDeg, showArrows, showLines, fieldLinesStale, showMeshDebug, showSensitiveAxes, theme }: {
+const MagneticScene = memo(function MagneticScene({ magnets, softBodies, cadBodies, sensors, simulation, selectedId, onSelect, onMagnetMove, onMagnetRotate, onSoftBodyMove, onSoftBodyRotate, onCadBodyMove, onCadBodyRotate, onSensorMove, onSensorRotate, onDraggingChange, transformMode, transformLocked, translationSnapMm, rotationSnapDeg, showArrows, showLines, fieldLinesStale, showMeshDebug, showSensitiveAxes, theme }: {
   magnets: Magnet[];
   softBodies: SoftMagneticBody[];
+  cadBodies: CadBody[];
   sensors: Sensor[];
   simulation: Simulation | null;
   selectedId: string;
@@ -742,6 +898,8 @@ const MagneticScene = memo(function MagneticScene({ magnets, softBodies, sensors
   onMagnetRotate: (id: string, rotation: Vec3) => void;
   onSoftBodyMove: (id: string, position: Vec3) => void;
   onSoftBodyRotate: (id: string, rotation: Vec3) => void;
+  onCadBodyMove: (id: string, position: Vec3) => void;
+  onCadBodyRotate: (id: string, rotation: Vec3) => void;
   onSensorMove: (id: string, position: Vec3) => void;
   onSensorRotate: (id: string, rotation: Vec3) => void;
   onDraggingChange: (dragging: boolean) => void;
@@ -775,6 +933,9 @@ const MagneticScene = memo(function MagneticScene({ magnets, softBodies, sensors
       ))}
       {softBodies.map((body) => (
         <SoftPlateModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} meshDivisions={simulation?.soft_material_results.find((result) => result.id === body.id)?.mesh_divisions} showMeshDebug={showMeshDebug} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onSoftBodyMove(body.id, position); if (transformMode === "rotate") onSoftBodyRotate(body.id, rotation); }} onDraggingChange={onDraggingChange} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
+      ))}
+      {cadBodies.map((body) => (
+        <CadBodyModel key={body.id} body={body} selected={selectedId === body.id} transformEnabled={!transformLocked} onSelect={() => onSelect(body.id)} onTransform={(position, rotation) => { onCadBodyMove(body.id, position); if (transformMode === "rotate") onCadBodyRotate(body.id, rotation); }} onDraggingChange={onDraggingChange} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} />
       ))}
       {sensors.map((sensor) => <SensorModel key={sensor.id} sensor={sensor} selected={selectedId === sensor.id} transformEnabled={!transformLocked} onSelect={() => onSelect(sensor.id)} onTransform={(position, rotation) => { onSensorMove(sensor.id, position); if (transformMode === "rotate") onSensorRotate(sensor.id, rotation); }} onDraggingChange={onDraggingChange} transformMode={transformMode} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showSensitiveAxes={showSensitiveAxes} theme={theme} />)}
       {showArrows && simulation && <FieldArrowBatch points={simulation.plane.points} vectors={simulation.plane.vectors} max={max} />}
@@ -1092,6 +1253,164 @@ function BenchComparisonPlot({ comparisons }: { comparisons: BenchComparison[] }
   );
 }
 
+const CAD_MAGNETIZATION_AXES: Array<{ label: string; value: Vec3 }> = [
+  { label: "+X", value: [1, 0, 0] },
+  { label: "−X", value: [-1, 0, 0] },
+  { label: "+Y", value: [0, 1, 0] },
+  { label: "−Y", value: [0, -1, 0] },
+  { label: "+Z", value: [0, 0, 1] },
+  { label: "−Z", value: [0, 0, -1] },
+];
+
+const cadAxisKey = (axis: Vec3) => CAD_MAGNETIZATION_AXES.findIndex(({ value }) => (
+  value.every((component, index) => component === axis[index])
+));
+
+function CadBodyMaterialFields({ body, onChange, nonlinearCpu = false }: { body: CadBody; onChange: (body: CadBody) => void; nonlinearCpu?: boolean }) {
+  const structuralMaterial = CAD_STRUCTURAL_MATERIALS.find((material) => material.id === body.structuralMaterialId)
+    ?? CAD_STRUCTURAL_MATERIALS[0];
+  const magnetMaterial = getMaterial(body.magnet.materialId);
+  const magnetGrade = getGrade(body.magnet.materialId, body.magnet.gradeId);
+  const softMaterial = getSoftMaterial(body.softMaterial.materialId);
+  const axisIndex = cadAxisKey(body.magnet.magnetizationDirection);
+
+  return <>
+    <div className="field">
+      <label>Simulation role</label>
+      <select
+        aria-label={`${body.name} simulation role`}
+        value={body.role}
+        onChange={(event) => {
+          const role = event.target.value as CadBodyRole;
+          onChange({ ...body, role, visible: role === "ignored" ? false : true });
+        }}
+      >
+        <option value="nonmagnetic">Structural / nonmagnetic</option>
+        <option value="permanent_magnet">Permanent magnet</option>
+        <option value="soft_magnetic">Soft magnetic material</option>
+        <option value="ignored">Ignore body</option>
+      </select>
+    </div>
+
+    {body.role === "nonmagnetic" && <>
+      <div className="field" style={{ marginTop: 9 }}>
+        <label>Structural material</label>
+        <select
+          aria-label={`${body.name} structural material`}
+          value={structuralMaterial.id}
+          onChange={(event) => onChange(applyCadStructuralMaterial(body, event.target.value))}
+        >
+          {CAD_STRUCTURAL_MATERIALS.map((material) => <option key={material.id} value={material.id}>{material.name}</option>)}
+        </select>
+      </div>
+      <p className="hint">{structuralMaterial.description}</p>
+    </>}
+
+    {body.role === "permanent_magnet" && <>
+      <div className="field" style={{ marginTop: 9 }}>
+        <label>Magnet material</label>
+        <select
+          aria-label={`${body.name} magnet material`}
+          value={body.magnet.materialId}
+          onChange={(event) => onChange(applyCadMagnetMaterial(body, { materialId: event.target.value as MagnetMaterialId }))}
+        >
+          {MAGNET_MATERIALS.map((material) => <option key={material.id} value={material.id}>{material.label}</option>)}
+        </select>
+      </div>
+      {magnetMaterial && magnetGrade && <>
+        <div className="field-row material-fields">
+          <div className="field" style={{ gridColumn: "span 2" }}>
+            <label>Grade</label>
+            <select
+              aria-label={`${body.name} magnet grade`}
+              value={body.magnet.gradeId}
+              onChange={(event) => onChange(applyCadMagnetMaterial(body, { gradeId: event.target.value }))}
+            >
+              {magnetMaterial.grades.map((grade) => <option key={grade.id} value={grade.id}>{grade.label}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label>Remanence</label>
+            <select
+              aria-label={`${body.name} remanence band`}
+              value={body.magnet.remanenceBand}
+              onChange={(event) => onChange(applyCadMagnetMaterial(body, { remanenceBand: event.target.value as RemanenceBand }))}
+            >
+              <option value="low">Low</option><option value="average">Average</option><option value="high">High</option>
+            </select>
+          </div>
+        </div>
+        <div className="field-row">
+          <div className="field">
+            <label>Temperature</label>
+            <div className="field-unit"><input
+              aria-label={`${body.name} magnet temperature`}
+              type="number"
+              step="5"
+              value={body.magnet.temperatureC}
+              onChange={(event) => onChange(applyCadMagnetMaterial(body, { temperatureC: Number(event.target.value) }))}
+            /><span>°C</span></div>
+          </div>
+          <div className="field" style={{ gridColumn: "span 2" }}>
+            <label>Local magnetization axis</label>
+            <select
+              aria-label={`${body.name} magnetization axis`}
+              value={axisIndex < 0 ? 4 : axisIndex}
+              onChange={(event) => onChange({
+                ...body,
+                magnet: { ...body.magnet, magnetizationDirection: [...CAD_MAGNETIZATION_AXES[Number(event.target.value)].value] as Vec3 },
+              })}
+            >
+              {CAD_MAGNETIZATION_AXES.map((axis, index) => <option key={axis.label} value={index}>{axis.label}</option>)}
+            </select>
+          </div>
+        </div>
+        <div className="field" style={{ marginTop: 9 }}>
+          <label>Polarity</label>
+          <select
+            aria-label={`${body.name} polarity`}
+            value={body.magnet.polarity}
+            onChange={(event) => onChange({ ...body, magnet: { ...body.magnet, polarity: Number(event.target.value) as 1 | -1 } })}
+          >
+            <option value="1">Along selected axis</option><option value="-1">Opposite selected axis</option>
+          </select>
+        </div>
+        <div className="material-summary cad-material-summary">
+          <div className="material-remanence"><span>Simulated remanence</span><strong>{round(body.magnet.remanence, 3)} mT</strong><small>at {round(body.magnet.temperatureC, 1)} °C</small></div>
+          <p className="hint">Magnetization is uniform through the imported closed body. The selected axis is local to the CAD body and follows its rotation.</p>
+        </div>
+      </>}
+    </>}
+
+    {body.role === "soft_magnetic" && <>
+      <div className="field" style={{ marginTop: 9 }}>
+        <label>Soft magnetic material</label>
+        <select
+          aria-label={`${body.name} soft magnetic material`}
+          value={body.softMaterial.materialId}
+          onChange={(event) => onChange(applyCadSoftMaterial(body, event.target.value))}
+        >
+          {SOFT_MAGNETIC_MATERIALS.map((material) => <option key={material.id} value={material.id}>{material.name}</option>)}
+        </select>
+      </div>
+      <div className="material-summary cad-material-summary">
+        <div className="mechanical-grid">
+          <span>Linear relative μr</span><b>{round(body.softMaterial.relativePermeability, 0)}</b>
+          <span>Saturation reference</span><b>{round(body.softMaterial.saturationReferenceT, 3)} T</b>
+          <span>Preview cells</span><b>{body.diagnostics.previewCellCount}</b>
+          <span>Refined cells</span><b>{body.diagnostics.refinedCellCount}</b>
+        </div>
+        <p className="hint">{nonlinearCpu && body.softMaterial.materialId === "aisi-1008-linear-screening"
+          ? "CPU mode solves the generic Modelica AISI 1008 nonlinear B–H approximation. The saved linear μr and engineering guard remain for compatibility, but μr is not frozen in this solve. Material data coverage, mesh convergence and bench validation are separate checks; this is not supplier-characterized steel."
+          : softMaterial?.limitations ?? body.softMaterial.notes}</p>
+        {body.softMaterial.sourceUrl && <a className="datasheet-link" href={body.softMaterial.sourceUrl} target="_blank" rel="noreferrer">Open material source ↗</a>}
+      </div>
+    </>}
+
+    {body.role === "ignored" && <p className="hint">This body remains in the imported assembly record but is hidden from the viewport and excluded from all field calculations.</p>}
+  </>;
+}
+
 export default function Simulator() {
   const [projectId, setProjectId] = useState(createProjectId);
   const [projectName, setProjectName] = useState(DEFAULT_PROJECT_NAME);
@@ -1122,6 +1441,10 @@ export default function Simulator() {
   const [libraryProjects, setLibraryProjects] = useState<LibraryProject[]>([]);
   const [magnets, setMagnets] = useState<Magnet[]>(initialMagnets);
   const [softBodies, setSoftBodies] = useState<SoftMagneticBody[]>([]);
+  const [cadAssemblies, setCadAssemblies] = useState<CadAssembly[]>([]);
+  const [cadImportDraft, setCadImportDraft] = useState<CadAssembly | null>(null);
+  const [cadImportBusy, setCadImportBusy] = useState(false);
+  const [cadImportError, setCadImportError] = useState("");
   const [sensors, setSensors] = useState<Sensor[]>(initialSensors);
   const [selectedId, setSelectedId] = useState("magnet-1");
   const [plane, setPlane] = useState<"xy" | "xz" | "yz">("xy");
@@ -1137,12 +1460,15 @@ export default function Simulator() {
   const [translationSnapMm, setTranslationSnapMm] = useState(DEFAULT_TRANSLATION_SNAP_MM);
   const [rotationSnapDeg, setRotationSnapDeg] = useState(DEFAULT_ROTATION_SNAP_DEG);
   const [motionEndpoint, setMotionEndpoint] = useState<"start" | "end">("start");
+  const [loadSettings, setLoadSettings] = useState(defaultLoadSettings);
   const [referenceExample, setReferenceExample] = useState<string | null>(null);
   const [simulation, setSimulation] = useState<Simulation | null>(null);
   const [switchStates, setSwitchStates] = useState<Record<string, boolean>>({});
   const [dualSwitchStates, setDualSwitchStates] = useState<Record<string, DualHallSwitchState>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
+  const [nonlinearCpuEnabled, setNonlinearCpuEnabled] = useState(false);
+  const [cpuSolveProgress, setCpuSolveProgress] = useState<{ stage?: string; iteration?: number; residual?: number; elements?: number } | null>(null);
   const [materialQuality, setMaterialQuality] = useState<"preview" | "refined">("preview");
   const [motionTargets, setMotionTargets] = useState<SceneTransforms>(() => captureSceneTransforms([...initialMagnets, ...initialSensors]));
   const [motionSteps, setMotionSteps] = useState(DEFAULT_MOTION_STEPS);
@@ -1152,11 +1478,34 @@ export default function Simulator() {
   const [motionPlaying, setMotionPlaying] = useState(false);
   const [motionPreparing, setMotionPreparing] = useState(false);
   const [motionProgress, setMotionProgress] = useState(0);
+  const [motionError, setMotionError] = useState("");
   const [benchComparisons, setBenchComparisons] = useState<BenchComparison[]>([]);
   const [benchFileName, setBenchFileName] = useState("");
   const [benchBusy, setBenchBusy] = useState(false);
   const [hasBenchmarkWorkspace, setHasBenchmarkWorkspace] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch(`${API}/api/health`, { signal: controller.signal }).then((response) => response.json())
+      .then((health: { nonlinear_cpu?: boolean }) => setNonlinearCpuEnabled(health.nonlinear_cpu === true)).catch(() => undefined);
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!nonlinearCpuEnabled || (!busy && !motionPreparing)) return;
+    const controller = new AbortController();
+    const poll = () => {
+      void fetch(`${API}/api/material-solver/progress`, { signal: controller.signal })
+        .then((response) => response.json()).then((value: { progress?: typeof cpuSolveProgress }) => {
+          if (!controller.signal.aborted) setCpuSolveProgress(value.progress ?? null);
+        }).catch(() => undefined);
+    };
+    poll();
+    const timer = window.setInterval(poll, 2000);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [busy, motionPreparing, nonlinearCpuEnabled]);
+  const cadFileInput = useRef<HTMLInputElement>(null);
   const newProjectCancelButton = useRef<HTMLButtonElement>(null);
   const openProjectCloseButton = useRef<HTMLButtonElement>(null);
   const firstAddObjectButton = useRef<HTMLButtonElement>(null);
@@ -1171,14 +1520,51 @@ export default function Simulator() {
   const sceneClipboardPasteCount = useRef(0);
   const shortcutStatusTimer = useRef<number | null>(null);
   const simulationRequest = useRef(0);
-  const simulationClientId = useId();
+  // React useId() is deterministic across reloads. Reusing it with a reset
+  // sequence counter makes the backend's latest-wins registry reject a new
+  // page session as stale. A page-instance UUID keeps request ordering local
+  // to the lifetime of this simulator mount.
+  const [simulationClientId] = useState(createSimulationClientId);
   const motionRunId = useRef("");
-  const liveSimulationAbort = useRef<AbortController | null>(null);
+  const liveSimulationAbort = useRef<SceneSimulationController | null>(null);
   const motionAbort = useRef<AbortController | null>(null);
+  const sceneHistory = useRef<SceneHistory | null>(null);
+  const [historyResetRevision, setHistoryResetRevision] = useState(0);
+  const appliedHistoryResetRevision = useRef(0);
+  const historySnapshot = useMemo<SceneHistorySnapshot>(() => ({
+    magnets, softBodies, cadAssemblies, sensors, motionTargets, motionSteps, selectedId, motionEndpoint,
+  }), [magnets, softBodies, cadAssemblies, sensors, motionTargets, motionSteps, selectedId, motionEndpoint]);
 
+  useLayoutEffect(() => {
+    if (appliedHistoryResetRevision.current !== historyResetRevision || !sceneHistory.current) {
+      sceneHistory.current = createSceneHistory(historySnapshot);
+      appliedHistoryResetRevision.current = historyResetRevision;
+    } else {
+      sceneHistory.current = recordSceneHistory(sceneHistory.current, historySnapshot, transformDragging);
+    }
+  }, [historySnapshot, historyResetRevision, transformDragging]);
+
+  useEffect(() => {
+    if (!transformDragging) return;
+    const finish = () => setTransformDragging(false);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
+    return () => {
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
+    };
+  }, [transformDragging]);
+
+  const cadBodies = useMemo(() => flattenCadBodies(cadAssemblies), [cadAssemblies]);
+  const loadMagnets = [...magnets.filter(m=>m.visible), ...cadBodies.filter(b=>b.visible && b.role==="permanent_magnet" && b.solverGeometry?.kind==="cylinder")];
+  const loadTarget = loadMagnets.find(m=>m.id === loadSettings.target);
+  const loadHinge = loadTarget && motionTargets[loadTarget.id]?.hinge;
+  const loadRows = useMemo(()=>continuousLoadAngles(motionFrames?.flatMap(f=>f.loadRow ? [f.loadRow] : []) ?? []),[motionFrames]);
   const startTransforms = useMemo(
-    () => captureSceneTransforms([...magnets, ...softBodies, ...sensors]),
-    [magnets, softBodies, sensors],
+    () => captureSceneTransforms([...magnets, ...softBodies, ...cadBodies, ...sensors]),
+    [cadBodies, magnets, softBodies, sensors],
   );
   const endpointMagnets = useMemo(
     () => motionEndpoint === "end"
@@ -1192,6 +1578,12 @@ export default function Simulator() {
       : softBodies,
     [motionEndpoint, motionSteps, motionTargets, softBodies, startTransforms],
   );
+  const endpointCadBodies = useMemo(
+    () => motionEndpoint === "end"
+      ? objectsAtMotionFrame(cadBodies, startTransforms, motionTargets, motionSteps, motionSteps)
+      : cadBodies,
+    [cadBodies, motionEndpoint, motionSteps, motionTargets, startTransforms],
+  );
   const endpointSensors = useMemo(
     () => motionEndpoint === "end"
       ? objectsAtMotionFrame(sensors, startTransforms, motionTargets, motionSteps, motionSteps)
@@ -1201,10 +1593,12 @@ export default function Simulator() {
   const cachedScene = motionFrames?.[motionFrame - 1] ?? null;
   const sceneMagnets = cachedScene?.magnets ?? endpointMagnets;
   const sceneSoftBodies = cachedScene?.softBodies ?? endpointSoftBodies;
+  const sceneCadBodies = cachedScene?.cadBodies ?? endpointCadBodies;
   const sceneSensors = cachedScene?.sensors ?? endpointSensors;
 
   const selected = magnets.find((m) => m.id === selectedId) ?? null;
   const selectedSoftBody = softBodies.find((body) => body.id === selectedId) ?? null;
+  const selectedCadBody = cadBodies.find((body) => body.id === selectedId) ?? null;
   const selectedSensor = sensors.find((item) => item.id === selectedId) ?? null;
   const activeSensor = selectedSensor ?? sensors[0] ?? null;
   const sensorModel = resolveSensorDefinition(
@@ -1214,12 +1608,15 @@ export default function Simulator() {
   const selectedMaterial = selected ? getMaterial(selected.materialId) : null;
   const selectedGrade = selected ? getGrade(selected.materialId, selected.gradeId) : null;
   const selectedSoftMaterial = selectedSoftBody ? getSoftMaterial(selectedSoftBody.materialId) : null;
-  const selectedMotionObject = selected ?? selectedSoftBody ?? selectedSensor;
+  const selectedMotionObject = selected ?? selectedSoftBody ?? selectedCadBody ?? selectedSensor;
   const selectedMotionTarget = selectedMotionObject
     ? motionTargets[selectedMotionObject.id] ?? { position: selectedMotionObject.position, rotation: selectedMotionObject.rotation }
     : null;
   const selectedSoftResult = selectedSoftBody
     ? simulation?.soft_material_results.find((result) => result.id === selectedSoftBody.id) ?? null
+    : null;
+  const selectedCadSoftResult = selectedCadBody?.role === "soft_magnetic"
+    ? simulation?.soft_material_results.find((result) => result.id === selectedCadBody.id) ?? null
     : null;
   const transformEditingLocked = motionPlaying || motionPreparing || Boolean(motionFrames);
   const projectVersionRows = buildProjectVersionRows(projectVersions, loadedProjectVersionCommit);
@@ -1403,8 +1800,19 @@ export default function Simulator() {
   }, [openProjectDialogOpen, projectLibraryStatus.connected]);
 
   useEffect(() => {
-    if (motionFrames || motionPreparing) return;
+    // Refinement belongs to the geometry it captured, including cached poses.
+    // A newer scene must cancel it instead of accepting its late response.
+    abortSceneSimulation(liveSimulationAbort.current, simulationClientId);
+    liveSimulationAbort.current = null;
     const requestId = ++simulationRequest.current;
+    if (motionFrames || motionPreparing) {
+      const timer = window.setTimeout(() => setBusy(false), 0);
+      return () => {
+        window.clearTimeout(timer);
+        abortSceneSimulation(liveSimulationAbort.current, simulationClientId);
+        liveSimulationAbort.current = null;
+      };
+    }
     const traceLinesThisRequest = showLines && (!transformDragging || liveFieldLinesWhileDragging);
     const controller = new AbortController();
     liveSimulationAbort.current = controller;
@@ -1416,6 +1824,7 @@ export default function Simulator() {
         const nextSimulation = await requestSimulation({
           magnets: sceneMagnets,
           softBodies: sceneSoftBodies,
+          cadBodies: sceneCadBodies,
           sensors: sceneSensors,
           plane,
           planeOffset,
@@ -1476,9 +1885,10 @@ export default function Simulator() {
       window.clearTimeout(busyTimer);
       window.clearTimeout(timer);
       controller.abort();
-      if (liveSimulationAbort.current === controller) liveSimulationAbort.current = null;
+      abortSceneSimulation(liveSimulationAbort.current, simulationClientId);
+      liveSimulationAbort.current = null;
     };
-  }, [sceneMagnets, sceneSoftBodies, sceneSensors, plane, planeOffset, showLines, showArrows, transformDragging, liveFieldLinesWhileDragging, motionFrames, motionPreparing, simulationClientId]);
+  }, [sceneMagnets, sceneSoftBodies, sceneCadBodies, sceneSensors, plane, planeOffset, showLines, showArrows, transformDragging, liveFieldLinesWhileDragging, motionFrames, motionPreparing, simulationClientId]);
 
   useEffect(() => {
     if (!motionPlaying || !motionFrames || motionFrame >= motionSteps) return;
@@ -1494,6 +1904,7 @@ export default function Simulator() {
   }, [motionFrame, motionFrames, motionPlaying, motionSteps]);
 
   const invalidateMotionRun = () => {
+    setMotionError("");
     motionAbort.current?.abort();
     void cancelSimulationRun(simulationClientId, motionRunId.current);
     motionAbort.current = null;
@@ -1508,6 +1919,18 @@ export default function Simulator() {
   const updateMagnet = (id: string, patch: Partial<Magnet>) => {
     invalidateMotionRun();
     setMagnets((items) => items.map((m) => m.id === id ? { ...m, ...patch } : m));
+    const original = magnets.find(m=>m.id===id);
+    if (original && (patch.position || patch.rotation)) {
+      setMotionTargets(current => {
+        const hinge=current[id]?.hinge;
+        return hinge ? {...current,[id]:transformAlongHinge({...original,...patch},hinge,1)} : current;
+      });
+    }
+  };
+
+  const configureLoad = (patch: Partial<LoadSettings>) => {
+    invalidateMotionRun();
+    setLoadSettings(s=>({...s,...patch}));
   };
 
   const updateSoftBody = (id: string, patch: Partial<SoftMagneticBody>) => {
@@ -1515,9 +1938,15 @@ export default function Simulator() {
     setSoftBodies((items) => items.map((body) => body.id === id ? { ...body, ...patch } : body));
   };
 
+  const updateImportedCadBody = (id: string, patch: Partial<CadBody> | ((body: CadBody) => CadBody)) => {
+    invalidateMotionRun();
+    setCadAssemblies((assemblies) => updateCadBody(assemblies, id, patch));
+  };
+
   const updateMotionTarget = (id: string, patch: Partial<MagnetTransform>) => {
     const object = magnets.find((item) => item.id === id)
       ?? softBodies.find((item) => item.id === id)
+      ?? cadBodies.find((item) => item.id === id)
       ?? sensors.find((item) => item.id === id);
     if (!object) return;
     setMotionFrames(null);
@@ -1525,7 +1954,7 @@ export default function Simulator() {
     setMotionFrame(1);
     setMotionTargets((current) => {
       const target = current[id] ?? { position: object.position, rotation: object.rotation };
-      return { ...current, [id]: { ...target, ...patch } };
+      return { ...current, [id]: { ...target, hinge:undefined, ...patch } };
     });
   };
 
@@ -1550,6 +1979,7 @@ export default function Simulator() {
   };
 
   const updateMotionSteps = (value: number) => {
+    if (motionPreparing) return;
     const nextSteps = normalizeMotionSteps(value);
     setMotionPlaying(false);
     setMotionSteps(nextSteps);
@@ -1561,10 +1991,11 @@ export default function Simulator() {
 
   const precomputeMotionSimulation = async (quality: "preview" | "refined") => {
     if (motionPreparing) return;
+    setMotionError("");
     // A scene edit schedules a debounced live solve. Cancel it before starting
     // the frame sequence so the backend receives one ordered workload instead
     // of a live solve racing the material solve for frame 1.
-    liveSimulationAbort.current?.abort();
+    abortSceneSimulation(liveSimulationAbort.current, simulationClientId);
     liveSimulationAbort.current = null;
     simulationRequest.current += 1;
     setBusy(false);
@@ -1574,10 +2005,13 @@ export default function Simulator() {
     const startSoftBodies = motionStarts
       ? objectsAtMotionFrame(softBodies, motionStarts, motionTargets, 1, motionSteps)
       : softBodies;
+    const startCadBodies = motionStarts
+      ? objectsAtMotionFrame(cadBodies, motionStarts, motionTargets, 1, motionSteps)
+      : cadBodies;
     const startSensors = motionStarts
       ? objectsAtMotionFrame(sensors, motionStarts, motionTargets, 1, motionSteps)
       : sensors;
-    const starts = motionStarts ?? captureSceneTransforms([...startMagnets, ...startSoftBodies, ...startSensors]);
+    const starts = motionStarts ?? captureSceneTransforms([...startMagnets, ...startSoftBodies, ...startCadBodies, ...startSensors]);
     const controller = new AbortController();
     const runId = `${simulationClientId}-motion-${++simulationRequest.current}`;
     motionRunId.current = runId;
@@ -1588,15 +2022,21 @@ export default function Simulator() {
     setError("");
     try {
       const frames = new Array<MotionFrame>(motionSteps);
+      const analysis = loadTarget ? loadSettings : defaultLoadSettings();
+      const targets = studyTargets(analysis, motionTargets);
       let nextFrame = 1;
       let completed = 0;
       const solveFrame = async (frameNumber: number) => {
-        const frameMagnets = objectsAtMotionFrame(startMagnets, starts, motionTargets, frameNumber, motionSteps);
-        const frameSoftBodies = objectsAtMotionFrame(startSoftBodies, starts, motionTargets, frameNumber, motionSteps);
-        const frameSensors = objectsAtMotionFrame(startSensors, starts, motionTargets, frameNumber, motionSteps);
+        const frameMagnets = objectsAtMotionFrame(startMagnets, starts, targets, frameNumber, motionSteps);
+        const frameSoftBodies = objectsAtMotionFrame(startSoftBodies, starts, targets, frameNumber, motionSteps);
+        const frameCadBodies = objectsAtMotionFrame(startCadBodies, starts, targets, frameNumber, motionSteps);
+        const frameSensors = objectsAtMotionFrame(startSensors, starts, targets, frameNumber, motionSteps);
+        const meta = analysis.target ? frameLoad(analysis,loadHinge,frameNumber,motionSteps) : null;
         const frameSimulation = await requestSimulation({
+          motionLoad: meta?.request,
           magnets: frameMagnets,
           softBodies: frameSoftBodies,
+          cadBodies: frameCadBodies,
           sensors: frameSensors,
           plane,
           planeOffset,
@@ -1611,7 +2051,18 @@ export default function Simulator() {
             run_id: runId,
           },
         });
-        frames[frameNumber - 1] = { magnets: frameMagnets, softBodies: frameSoftBodies, sensors: frameSensors, simulation: frameSimulation };
+        if (controller.signal.aborted || motionAbort.current !== controller) return;
+        const load = frameSimulation.motion_load;
+        if (meta && (!load || load.target_id!==analysis.target || !Number.isFinite(load.axis_torque_nmm))) {
+          throw new Error("Missing requested torque. Check that the running API includes motion load analysis.");
+        }
+        const measuredBody = meta && [...frameMagnets,...frameCadBodies].find(b=>b.id===analysis.target);
+        const angle = meta?.angle ?? (meta && measuredBody ? rotationOnAxis(starts[analysis.target].rotation,measuredBody.rotation,meta.request.axis) : null);
+        const loadRow = meta && load ? {frame:frameNumber, progress:meta.progress, phase:meta.phase, angle,
+          load, restoring: meta.restoringSign === null ? null : meta.restoringSign*load.axis_torque_nmm,
+          validity:[frameSimulation.material_solver.qualification ?? frameSimulation.material_solver.mode,
+            ...frameSimulation.soft_material_results.map(r=>r.validity)].join(";")} : undefined;
+        frames[frameNumber - 1] = {loadRow, magnets: frameMagnets, softBodies: frameSoftBodies, cadBodies: frameCadBodies, sensors: frameSensors, simulation: frameSimulation };
         completed += 1;
         setMotionProgress(completed / motionSteps);
       };
@@ -1623,7 +2074,8 @@ export default function Simulator() {
           await solveFrame(frameNumber);
         }
       };
-      const concurrency = startSoftBodies.some((body) => body.visible) ? 1 : 2;
+      const concurrency = startSoftBodies.some((body) => body.visible)
+        || startCadBodies.some((body) => body.visible && body.role === "soft_magnetic") ? 1 : 2;
       await Promise.all(Array.from({ length: concurrency }, () => worker()));
       if (controller.signal.aborted) return;
       setMotionStarts(starts);
@@ -1633,13 +2085,19 @@ export default function Simulator() {
       setMaterialQuality(quality);
       setMotionEndpoint("start");
     } catch (cause) {
-      if ((cause as Error).name !== "AbortError") {
-        setError(simulationFailureMessage("Motion preparation failed", cause));
+      if (!controller.signal.aborted && motionAbort.current === controller) {
+        controller.abort();
+        void cancelSimulationRun(simulationClientId, runId);
+        const message=simulationFailureMessage("Motion preparation failed", cause);
+        setError(message);
+        setMotionError(message);
       }
     } finally {
-      if (motionAbort.current === controller) motionAbort.current = null;
+      if (motionAbort.current === controller) {
+        motionAbort.current = null;
+        setMotionPreparing(false);
+      }
       if (motionRunId.current === runId) motionRunId.current = "";
-      setMotionPreparing(false);
     }
   };
 
@@ -1666,31 +2124,42 @@ export default function Simulator() {
 
   const refineCurrentScene = async () => {
     if (busy || motionPreparing) return;
+    abortSceneSimulation(liveSimulationAbort.current, simulationClientId);
+    const requestId = ++simulationRequest.current;
+    const controller: SceneSimulationController = new AbortController();
+    controller.runId = `refine-current-${requestId}`;
+    liveSimulationAbort.current = controller;
     setBusy(true);
     try {
       const next = await requestSimulation({
         magnets: sceneMagnets,
         softBodies: sceneSoftBodies,
+        cadBodies: sceneCadBodies,
         sensors: sceneSensors,
         plane,
         planeOffset,
         showLines,
         showArrows,
         quality: "refined",
+        signal: controller.signal,
         requestContext: {
           client_id: simulationClientId,
-          sequence: ++simulationRequest.current,
+          sequence: requestId,
           purpose: "refine",
-          run_id: "refine-current",
+          run_id: controller.runId,
         },
       });
+      if (controller.signal.aborted || requestId !== simulationRequest.current) return;
       setSimulation(next);
       setMaterialQuality("refined");
       setError("");
     } catch (cause) {
-      setError(simulationFailureMessage("Refined solve failed", cause));
+      if (!controller.signal.aborted && requestId === simulationRequest.current) {
+        setError(simulationFailureMessage("Refined solve failed", cause));
+      }
     } finally {
-      setBusy(false);
+      if (liveSimulationAbort.current === controller) liveSimulationAbort.current = null;
+      if (requestId === simulationRequest.current) setBusy(false);
     }
   };
 
@@ -1727,6 +2196,28 @@ export default function Simulator() {
   const updateViewportSoftBodyTransform = (id: string, patch: Partial<MagnetTransform>) => {
     if (motionEndpoint === "end") updateMotionTarget(id, patch);
     else updateSoftBody(id, patch);
+  };
+
+  const updateViewportCadBodyTransform = (id: string, patch: Partial<MagnetTransform>) => {
+    if (motionEndpoint === "end") updateMotionTarget(id, { ...patch, hinge: undefined });
+    else updateImportedCadBody(id, patch);
+  };
+
+  const updateCadHingeAngle = (body: CadBody, target: MagnetTransform, angleDeg: number) => {
+    if (!target.hinge) return;
+    const hinge = { ...target.hinge, angleDeg: Math.max(-180, Math.min(180, angleDeg)) };
+    const end = transformAlongHinge(
+      { position: body.position, rotation: body.rotation },
+      hinge,
+      1,
+    );
+    updateMotionTarget(body.id, { position: end.position, rotation: end.rotation, hinge });
+  };
+
+  const setNativeHinge = (magnet: Magnet, hinge: NonNullable<MagnetTransform["hinge"]>) => {
+    const length=Math.hypot(...hinge.axis);
+    if (length<1e-12 || !Number.isFinite(length)) { setError("A hinge requires a nonzero axis."); return; }
+    updateMotionTarget(magnet.id,transformAlongHinge(magnet,{...hinge,axis:hinge.axis.map(v=>v/length) as Vec3},1));
   };
 
   const updateViewportSensorTransform = (id: string, patch: Partial<MagnetTransform>) => {
@@ -1789,11 +2280,66 @@ export default function Simulator() {
     setSelectedId(next.id);
   };
 
+  const importCadFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setCadImportBusy(true);
+    setCadImportError("");
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const response = await fetch(`${API}/api/cad/import`, { method: "POST", body: form });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null) as { detail?: string } | null;
+        throw new Error(payload?.detail ?? `CAD service returned ${response.status}`);
+      }
+      const assembly = parseCadImportResponse(await response.json());
+      const suggested = {
+        ...assembly,
+        bodies: assembly.bodies.map((body) => {
+          const name = body.name.toLowerCase();
+          if (/magnet|ndfeb|neodymium|smco|alnico/.test(name)) return { ...body, role: "permanent_magnet" as const };
+          if (/steel|iron|ferrite|hiperco|hymu|mu[- ]?metal/.test(name)) return { ...body, role: "soft_magnetic" as const };
+          if (/pla|petg/.test(name)) return applyCadStructuralMaterial(body, name.includes("petg") ? "petg" : "pla");
+          return body;
+        }),
+      };
+      setCadImportDraft(suggested);
+    } catch (cause) {
+      setCadImportError(cause instanceof Error ? cause.message : String(cause));
+      setCadImportDraft(null);
+    } finally {
+      setCadImportBusy(false);
+    }
+  };
+
+  const updateCadImportDraftBody = (id: string, update: Partial<CadBody> | ((body: CadBody) => CadBody)) => {
+    setCadImportDraft((draft) => draft ? updateCadBody([draft], id, update)[0] : draft);
+  };
+
+  const addCadImportToScene = () => {
+    if (!cadImportDraft) return;
+    invalidateMotionRun();
+    setCadAssemblies((assemblies) => [...assemblies, cadImportDraft]);
+    setMotionTargets((current) => ({
+      ...current,
+      ...Object.fromEntries(cadImportDraft.bodies.map((body) => [body.id, {
+        position: [...body.position] as Vec3,
+        rotation: [...body.rotation] as Vec3,
+      }])),
+    }));
+    setSelectedId(cadImportDraft.bodies[0]?.id ?? "");
+    setCadImportDraft(null);
+    setCadImportError("");
+  };
+
   const addObjectFromMenu = (kind: AddObjectKind) => {
     setAddObjectMenuOpen(false);
     if (kind === "cylinder" || kind === "cuboid") addMagnet(kind);
     else if (kind === "soft-body") addSoftBody();
-    else addSensor();
+    else if (kind === "sensor") addSensor();
+    else window.setTimeout(() => cadFileInput.current?.click(), 0);
   };
 
   const duplicate = () => {
@@ -1808,6 +2354,7 @@ export default function Simulator() {
       [id]: {
         position: sourceTarget.position.map((value, index) => value + (index === 0 ? 2 : 0)) as Vec3,
         rotation: [...sourceTarget.rotation] as Vec3,
+        ...(sourceTarget.hinge ? {hinge:{...sourceTarget.hinge,pivot:[sourceTarget.hinge.pivot[0]+2,...sourceTarget.hinge.pivot.slice(1)] as Vec3}} : {}),
       },
     }));
     setSelectedId(id);
@@ -1847,6 +2394,37 @@ export default function Simulator() {
     }, 1600);
   };
 
+  const restoreSceneEdit = (direction: "undo" | "redo") => {
+    if (transformDragging || motionPreparing || motionPlaying) {
+      announceShortcut("Finish dragging, preparing, or playing before undoing scene edits");
+      return;
+    }
+    const current = recordSceneHistory(sceneHistory.current ?? createSceneHistory(historySnapshot), historySnapshot);
+    const restored = direction === "undo" ? undoSceneHistory(current) : redoSceneHistory(current);
+    sceneHistory.current = restored;
+    if (restored === current) {
+      announceShortcut(direction === "undo" ? "Nothing to undo" : "Nothing to redo");
+      return;
+    }
+    abortSceneSimulation(liveSimulationAbort.current, simulationClientId);
+    simulationRequest.current += 1;
+    invalidateMotionRun();
+    const state = restored.present;
+    setMagnets(state.magnets);
+    setSoftBodies(state.softBodies);
+    setCadAssemblies(state.cadAssemblies);
+    setSensors(state.sensors);
+    setMotionTargets(state.motionTargets);
+    setMotionSteps(state.motionSteps);
+    setSelectedId(state.selectedId);
+    setMotionEndpoint(state.motionEndpoint);
+    setSwitchStates({});
+    setDualSwitchStates({});
+    setMaterialQuality("preview");
+    setError("");
+    announceShortcut(direction === "undo" ? "Undid scene edit" : "Redid scene edit");
+  };
+
   const copySelectedObject = () => {
     if (selected) {
       sceneClipboard.current = cloneSceneClipboard({
@@ -1866,6 +2444,15 @@ export default function Simulator() {
       sceneClipboardPasteCount.current = 0;
       return selectedSoftBody.name;
     }
+    if (selectedCadBody) {
+      sceneClipboard.current = cloneSceneClipboard({
+        kind: "cad-body",
+        object: selectedCadBody,
+        target: motionTargets[selectedCadBody.id] ?? { position: selectedCadBody.position, rotation: selectedCadBody.rotation },
+      });
+      sceneClipboardPasteCount.current = 0;
+      return selectedCadBody.name;
+    }
     if (selectedSensor) {
       sceneClipboard.current = cloneSceneClipboard({
         kind: "sensor",
@@ -1884,15 +2471,38 @@ export default function Simulator() {
     if (transformEditingLocked) return { state: "locked" };
 
     invalidateMotionRun();
-    const idPrefix = clipboard.kind === "magnet" ? "magnet" : clipboard.kind === "soft-body" ? "soft-body" : "sensor";
+    const idPrefix = clipboard.kind === "magnet" ? "magnet" : clipboard.kind === "soft-body" ? "soft-body" : clipboard.kind === "cad-body" ? "cad-body" : "sensor";
     const id = `${idPrefix}-${crypto.randomUUID()}`;
-    const names = [...magnets, ...softBodies, ...sensors].map((item) => item.name);
+    const names = [...magnets, ...softBodies, ...cadBodies, ...sensors].map((item) => item.name);
     const pasted = pasteSceneClipboard(clipboard, id, names, 2 * (sceneClipboardPasteCount.current + 1));
 
     if (pasted.kind === "magnet") {
       setMagnets((items) => [...items, pasted.object]);
     } else if (pasted.kind === "soft-body") {
       setSoftBodies((items) => [...items, pasted.object]);
+    } else if (pasted.kind === "cad-body") {
+      setCadAssemblies((assemblies) => {
+        if (assemblies.some((assembly) => assembly.id === pasted.object.assemblyId)) {
+          return assemblies.map((assembly) => assembly.id === pasted.object.assemblyId
+            ? { ...assembly, bodies: [...assembly.bodies, pasted.object] }
+            : assembly);
+        }
+        const assemblyId = `cad-assembly-${crypto.randomUUID()}`;
+        pasted.object.assemblyId = assemblyId;
+        return [...assemblies, {
+          id: assemblyId,
+          name: `${pasted.object.sourceFileName.replace(/\.(?:stp|step)$/i, "")} copies`,
+          sourceFileName: pasted.object.sourceFileName,
+          sourceFormat: "step",
+          sourceSha256: "clipboard-copy",
+          unit: "mm",
+          importedAt: new Date().toISOString(),
+          mesher: "Copied from an imported FluxLab body",
+          boundsMm: structuredClone(pasted.object.boundsMm),
+          warnings: ["The source assembly was removed before this CAD body was pasted."],
+          bodies: [pasted.object],
+        }];
+      });
     } else {
       setSensors((items) => [...items, pasted.object]);
     }
@@ -1903,11 +2513,12 @@ export default function Simulator() {
   };
 
   const deleteSelectedObject = () => {
-    const object = selected ?? selectedSoftBody ?? selectedSensor;
+    const object = selected ?? selectedSoftBody ?? selectedCadBody ?? selectedSensor;
     if (!object) return null;
     invalidateMotionRun();
     if (selected) setMagnets((items) => items.filter((item) => item.id !== selected.id));
     else if (selectedSoftBody) setSoftBodies((items) => items.filter((item) => item.id !== selectedSoftBody.id));
+    else if (selectedCadBody) setCadAssemblies((assemblies) => removeCadBody(assemblies, selectedCadBody.id));
     else {
       setSensors((items) => items.filter((item) => item.id !== object.id));
       setSwitchStates((current) => Object.fromEntries(Object.entries(current).filter(([sensorId]) => sensorId !== object.id)));
@@ -1940,6 +2551,13 @@ export default function Simulator() {
     setSelectedId("");
   };
 
+  const deleteImportedCadBody = (id: string) => {
+    invalidateMotionRun();
+    setCadAssemblies((assemblies) => removeCadBody(assemblies, id));
+    setMotionTargets((current) => Object.fromEntries(Object.entries(current).filter(([objectId]) => objectId !== id)));
+    setSelectedId("");
+  };
+
   const deleteSensor = (id: string) => {
     invalidateMotionRun();
     setSensors((items) => items.filter((item) => item.id !== id));
@@ -1950,10 +2568,12 @@ export default function Simulator() {
   const loadReferenceBenchmark = (id: string) => {
     const benchmark = getReferenceBenchmark(id);
     if (!benchmark) return;
+    setHistoryResetRevision((revision) => revision + 1);
     if (!benchmarkWorkspace.current) {
       benchmarkWorkspace.current = cloneBenchmarkWorkspace({
         magnets,
         softBodies,
+        cadAssemblies,
         sensors,
         selectedId,
         plane,
@@ -1980,8 +2600,10 @@ export default function Simulator() {
     setSimulation(null);
     setMagnets(example.magnets);
     setSoftBodies([]);
+    setCadAssemblies([]);
     setSensors(example.sensors);
     setMotionTargets(captureSceneTransforms([...example.magnets, ...example.sensors]));
+    setLoadSettings(defaultLoadSettings());
     setMotionEndpoint("start");
     setSelectedId(defaultSample.sensorId ?? benchmark.selectedSensorId);
     setPlane(benchmark.plane);
@@ -1997,6 +2619,7 @@ export default function Simulator() {
   };
 
   const removeReferenceBenchmark = () => {
+    setHistoryResetRevision((revision) => revision + 1);
     const snapshot = benchmarkWorkspace.current;
     benchmarkWorkspace.current = null;
     setHasBenchmarkWorkspace(false);
@@ -2012,6 +2635,7 @@ export default function Simulator() {
     const restored = cloneBenchmarkWorkspace(snapshot);
     setMagnets(restored.magnets);
     setSoftBodies(restored.softBodies);
+    setCadAssemblies(restored.cadAssemblies);
     setSensors(restored.sensors);
     setSelectedId(restored.selectedId);
     setPlane(restored.plane);
@@ -2025,6 +2649,7 @@ export default function Simulator() {
     setRotationSnapDeg(restored.rotationSnapDeg);
     setMotionEndpoint(restored.motionEndpoint);
     setMotionTargets(restored.motionTargets);
+    setLoadSettings(defaultLoadSettings());
     setMotionSteps(restored.motionSteps);
     setSwitchStates(restored.switchStates);
     setDualSwitchStates(restored.dualSwitchStates);
@@ -2053,6 +2678,7 @@ export default function Simulator() {
       savedAt,
       magnets,
       softBodies,
+      cadAssemblies,
       sensors,
       plane,
       planeOffset,
@@ -2065,10 +2691,10 @@ export default function Simulator() {
     });
   };
 
-  const downloadProject = (name: string, savedAt: string) => {
+  const downloadProject = async (name: string, savedAt: string) => {
     const normalizedName = normalizeProjectName(name);
     const project = buildProjectSnapshot(normalizedName, savedAt);
-    const blob = new Blob([JSON.stringify(project, null, 2)], { type: "application/json" });
+    const blob = await encodeFluxLabProject(project);
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -2096,9 +2722,10 @@ export default function Simulator() {
   };
 
   const confirmNewProject = () => {
+    setHistoryResetRevision((revision) => revision + 1);
     const freshMagnets = structuredClone(initialMagnets);
     const freshSensors = structuredClone(initialSensors);
-    liveSimulationAbort.current?.abort();
+    abortSceneSimulation(liveSimulationAbort.current, simulationClientId);
     liveSimulationAbort.current = null;
     simulationRequest.current += 1;
     invalidateMotionRun();
@@ -2130,6 +2757,9 @@ export default function Simulator() {
 
     setMagnets(freshMagnets);
     setSoftBodies([]);
+    setCadAssemblies([]);
+    setCadImportDraft(null);
+    setCadImportError("");
     setSensors(freshSensors);
     setSelectedId(freshMagnets[0]?.id ?? freshSensors[0]?.id ?? "");
     setPlane("xy");
@@ -2147,6 +2777,7 @@ export default function Simulator() {
     setError("");
 
     setMotionTargets(captureSceneTransforms([...freshMagnets, ...freshSensors]));
+    setLoadSettings(defaultLoadSettings());
     setMotionSteps(DEFAULT_MOTION_STEPS);
     setMotionEndpoint("start");
     setSwitchStates({});
@@ -2157,6 +2788,7 @@ export default function Simulator() {
     setBenchBusy(false);
     setHasBenchmarkWorkspace(false);
     if (fileInput.current) fileInput.current.value = "";
+    if (cadFileInput.current) cadFileInput.current.value = "";
     if (validationInput.current) validationInput.current.value = "";
   };
 
@@ -2188,7 +2820,7 @@ export default function Simulator() {
         setProjectName(normalizedName);
         setLastSavedAt(savedAt);
         setSaveDialogOpen(false);
-        downloadProject(normalizedName, savedAt);
+        await downloadProject(normalizedName, savedAt);
       }
       if (quickSave) announceShortcut(`Saved ${normalizedName}`);
       return true;
@@ -2264,6 +2896,12 @@ export default function Simulator() {
       if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
       if (saveDialogOpen || newProjectDialogOpen || openProjectDialogOpen || addObjectMenuOpen) return;
 
+      if (keybindMatches(event, keybinds.undo) || keybindMatches(event, keybinds.redo)) {
+        event.preventDefault();
+        restoreSceneEdit(keybindMatches(event, keybinds.undo) ? "undo" : "redo");
+        return;
+      }
+
       if (keybindMatches(event, keybinds.addObject)) {
         event.preventDefault();
         setAddObjectMenuOpen(true);
@@ -2295,7 +2933,8 @@ export default function Simulator() {
     return () => window.removeEventListener("keydown", handleKeyboardShortcut);
   }, []);
 
-  const loadProjectState = (project: FluxLabProjectState, versionCommit: string | null = null) => {
+  const loadProjectState = useCallback((project: FluxLabProjectState, versionCommit: string | null = null) => {
+    setHistoryResetRevision((revision) => revision + 1);
     benchmarkWorkspace.current = null;
     setOpenProjectDialogOpen(false);
     setOpenProjectError("");
@@ -2314,7 +2953,9 @@ export default function Simulator() {
     setLastSavedAt(project.savedAt ?? null);
     setMagnets(project.magnets);
     setSoftBodies(project.softBodies);
+    setCadAssemblies(project.cadAssemblies);
     setMotionTargets(project.motion.targets);
+    setLoadSettings(defaultLoadSettings());
     setMotionSteps(project.motion.steps);
     setMotionStarts(null);
     setMotionFrame(1);
@@ -2327,17 +2968,37 @@ export default function Simulator() {
     setPlaneOffset(project.view.planeOffset);
     setTranslationSnapMm(project.view.translationSnapMm);
     setRotationSnapDeg(project.view.rotationSnapDeg);
-    setSelectedId(project.magnets[0]?.id ?? project.softBodies[0]?.id ?? project.sensors[0]?.id ?? "");
+    setSelectedId(project.magnets[0]?.id ?? project.softBodies[0]?.id ?? project.cadAssemblies[0]?.bodies[0]?.id ?? project.sensors[0]?.id ?? "");
     setReferenceExample(getReferenceBenchmark(project.reference?.id)?.id ?? null);
     setProjectVersions([]);
     setLoadedProjectVersionCommit(versionCommit);
-  };
+  }, []);
+
+  useEffect(() => {
+    const projectPath = new URLSearchParams(window.location.search).get("openProject");
+    if (!projectPath?.startsWith("/assets/recovered-") || !projectPath.endsWith(".json")) return;
+
+    let cancelled = false;
+    const openRecoveredProject = async () => {
+      try {
+        const response = await fetch(projectPath, { cache: "no-store" });
+        if (!response.ok) throw new Error(`Project request failed with ${response.status}`);
+        const fileName = projectPath.split("/").at(-1) ?? "project.json";
+        const project = parseFluxLabProjectJson(await response.text(), projectNameFromFileName(fileName));
+        if (!cancelled) loadProjectState(project);
+      } catch {
+        if (!cancelled) setError("The recovered FluxLab project could not be opened.");
+      }
+    };
+    void openRecoveredProject();
+    return () => { cancelled = true; };
+  }, [loadProjectState]);
 
   const importProject = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
     try {
-      const project = parseFluxLabProjectJson(await file.text(), projectNameFromFileName(file.name));
+      const project = parseFluxLabProjectJson(await decodeFluxLabProjectFile(file), projectNameFromFileName(file.name));
       if (window.confirm(`Open “${project.name}” from this computer? Unsaved workspace changes will be replaced.`)) {
         loadProjectState(project);
       }
@@ -2348,10 +3009,10 @@ export default function Simulator() {
     event.target.value = "";
   };
 
-  const exportCurrentProject = () => {
+  const exportCurrentProject = async () => {
     const savedAt = new Date().toISOString();
-    downloadProject(projectName, savedAt);
-    setProjectLibraryMessage("Exported a portable JSON snapshot.");
+    await downloadProject(projectName, savedAt);
+    setProjectLibraryMessage("Exported a compressed portable FluxLab project.");
   };
 
   const connectGitHubProjectLibrary = async (event: FormEvent<HTMLFormElement>) => {
@@ -2528,6 +3189,7 @@ export default function Simulator() {
         const result = await requestSimulation({
           magnets: [fixtureMagnet],
           softBodies: [fixturePlate],
+          cadBodies: [],
           sensors: [fixtureSensor],
           plane: "xy",
           planeOffset: measurement.sensorPosition[2],
@@ -2643,7 +3305,7 @@ export default function Simulator() {
       ? "Complete"
       : motionFrames && motionFrame > 1 ? "Paused"
         : motionFrames ? "Ready" : motionEndpoint === "end" ? "Editing end" : "Editing start";
-  const motionObjectCount = magnets.length + softBodies.length + sensors.length;
+  const motionObjectCount = magnets.length + softBodies.length + cadBodies.length + sensors.length;
   const benchValidationLabel = benchComparisons.length === 0
     ? "Bench pending"
     : benchComparisons.every((comparison) => comparison.passes) ? "Bench passed" : "Review failures";
@@ -2674,7 +3336,8 @@ export default function Simulator() {
           <span className="new-project-long">New project</span><span className="new-project-short">New</span>
         </button>
         <button className="secondary-btn" onClick={openProjectDialog}>Open</button>
-        <input ref={fileInput} type="file" accept="application/json" hidden onChange={importProject} />
+        <input ref={fileInput} type="file" accept=".fluxlab,.json,application/json,application/vnd.fluxlab.project+gzip" hidden onChange={importProject} />
+        <input ref={cadFileInput} type="file" accept=".step,.stp,model/step" hidden onChange={importCadFile} />
         <button className="primary-btn" onClick={openSaveDialog}>Save project</button>
         <button
           className={`icon-btn settings-toggle ${settingsOpen ? "active" : ""}`}
@@ -2710,7 +3373,7 @@ export default function Simulator() {
               onClick={() => setOpenProjectDialogOpen(false)}
             >Close</button>
           </div>
-          <p id="open-project-description">Choose a project from your connected repository or open a portable FluxLab JSON file from this computer.</p>
+          <p id="open-project-description">Choose a project from your connected repository or open a portable `.fluxlab` package or legacy JSON file from this computer.</p>
 
           <div className="open-project-sections">
             <section className="open-project-source repository-source" aria-labelledby="repository-projects-title">
@@ -2761,9 +3424,9 @@ export default function Simulator() {
                   <span className="open-project-source-kicker">Portable file</span>
                   <h3 id="computer-project-title">This computer</h3>
                 </div>
-                <span className="open-project-json-badge">JSON</span>
+                <span className="open-project-json-badge">.fluxlab</span>
               </div>
-              <p className="open-project-source-copy">Open a downloaded or shared FluxLab project file. Versions 1–7 are migrated automatically.</p>
+              <p className="open-project-source-copy">Open a compressed .fluxlab package or a legacy JSON project. Versions 1–8 are migrated automatically.</p>
               <button
                 type="button"
                 className="secondary-btn open-project-file-button"
@@ -2822,7 +3485,7 @@ export default function Simulator() {
           <h2 id="save-project-title">Name and save this project</h2>
           <p>{projectLibraryStatus.connected
             ? `This creates a version in ${projectLibraryStatus.repository} and synchronizes it to GitHub.`
-            : "This downloads a portable JSON project. Connect GitHub in Settings to save without creating repeated downloads."}</p>
+            : "This downloads a compressed portable .fluxlab project. Connect GitHub in Settings to save without creating repeated downloads."}</p>
           <label htmlFor="save-project-name">Project name</label>
           <input
             ref={saveNameInput}
@@ -2886,10 +3549,92 @@ export default function Simulator() {
         </section>
       </div>}
 
+      {(cadImportBusy || cadImportError || cadImportDraft) && <div
+        className="save-project-backdrop"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !cadImportBusy) {
+            setCadImportDraft(null);
+            setCadImportError("");
+          }
+        }}
+      >
+        <section
+          className="save-project-dialog cad-import-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cad-import-title"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !cadImportBusy) {
+              setCadImportDraft(null);
+              setCadImportError("");
+            }
+          }}
+        >
+          <div className="cad-import-head">
+            <div>
+              <div className="save-project-eyebrow">Fusion / CAD assembly</div>
+              <h2 id="cad-import-title">{cadImportBusy ? "Preparing STEP assembly" : cadImportError ? "CAD import failed" : "Assign simulation roles"}</h2>
+            </div>
+            {!cadImportBusy && <button type="button" className="icon-btn" onClick={() => { setCadImportDraft(null); setCadImportError(""); }}>Close</button>}
+          </div>
+
+          {cadImportBusy ? <div className="cad-import-progress" role="status">
+            <span className="cad-import-spinner" aria-hidden="true" />
+            <strong>Reading solids and building physics meshes…</strong>
+            <p>FluxLab is preserving assembly placement, triangulating display surfaces, and generating preview and refined tetrahedral meshes.</p>
+          </div> : cadImportError ? <>
+            <div className="settings-notice error" role="alert">{cadImportError}</div>
+            <p className="hint">Export the Fusion assembly as STEP with solid bodies. STL is intentionally not accepted because it loses assembly structure and reliable material regions.</p>
+            <div className="save-project-actions">
+              <button type="button" className="secondary-btn" onClick={() => { setCadImportError(""); window.setTimeout(() => cadFileInput.current?.click(), 0); }}>Choose another STEP file</button>
+              <button type="button" className="primary-btn" onClick={() => setCadImportError("")}>Close</button>
+            </div>
+          </> : cadImportDraft && <>
+            <div className="cad-import-summary">
+              <div><span>Assembly</span><strong>{cadImportDraft.name}</strong></div>
+              <div><span>Solid bodies</span><strong>{cadImportDraft.bodies.length}</strong></div>
+              <div><span>Size</span><strong>{cadImportDraft.boundsMm.dimensions.map((value) => round(value, 2)).join(" × ")} mm</strong></div>
+              <div><span>Mesher</span><strong>{cadImportDraft.mesher}</strong></div>
+            </div>
+            <p className="cad-import-copy">Assign each closed body as a permanent magnet, a linear soft magnetic material, a structural nonmagnetic part, or ignored geometry. You can revise every assignment later in the inspector.</p>
+            {cadImportDraft.warnings.length > 0 && <div className="cad-import-warnings">
+              {cadImportDraft.warnings.map((warning) => <p key={warning}>{warning}</p>)}
+            </div>}
+            <div className="cad-import-body-list" role="region" aria-label="Imported CAD bodies" tabIndex={0}>
+              {cadImportDraft.bodies.map((body) => <article className="cad-import-body" key={body.id}>
+                <div className="cad-import-body-head">
+                  <span className="cad-import-body-color" style={{ background: cadBodyColor(body) }} aria-hidden="true" />
+                  <div>
+                    <input
+                      aria-label={`${body.name} name`}
+                      value={body.name}
+                      onChange={(event) => updateCadImportDraftBody(body.id, { name: event.target.value })}
+                    />
+                    <small>{round(body.volumeMm3, 2)} mm³ · {body.diagnostics.triangleCount.toLocaleString()} triangles · {body.diagnostics.closed ? "closed solid" : `${body.diagnostics.openEdgeCount} open edges`}</small>
+                  </div>
+                  <span className={`cad-mesh-status ${body.diagnostics.closed ? "closed" : "open"}`}>{body.diagnostics.closed ? "Ready" : "Review"}</span>
+                </div>
+                <div className="cad-import-material-fields">
+                  <CadBodyMaterialFields body={body} nonlinearCpu={nonlinearCpuEnabled} onChange={(next) => updateCadImportDraftBody(body.id, next)} />
+                </div>
+              </article>)}
+            </div>
+            <div className="cad-import-footnote">
+              <strong>Static magnetic scope</strong>
+              <span>ABS, PLA, PETG, aluminum, and other nonmagnetic bodies provide visual geometry and spacing. Eddy currents, nonlinear saturation, contact, and force are not introduced by this importer.</span>
+            </div>
+            <div className="save-project-actions">
+              <button type="button" className="secondary-btn" onClick={() => setCadImportDraft(null)}>Cancel</button>
+              <button type="button" className="primary-btn" onClick={addCadImportToScene}>Add {cadImportDraft.bodies.length} {cadImportDraft.bodies.length === 1 ? "body" : "bodies"}</button>
+            </div>
+          </>}
+        </section>
+      </div>}
+
       <div className="workspace">
         <aside className="sidebar left">
           <section className="side-section">
-            <div className="section-head"><span className="section-title">Scene objects</span><span className="hint">{magnets.length + softBodies.length + sensors.length}</span></div>
+            <div className="section-head"><span className="section-title">Scene objects</span><span className="hint">{magnets.length + softBodies.length + cadBodies.length + sensors.length}</span></div>
             {magnets.map((magnet) => (
               <button key={magnet.id} className={`object-card ${selectedId === magnet.id ? "selected" : ""}`} onClick={() => setSelectedId(magnet.id)}>
                 <span className="object-icon">{magnet.shape === "cylinder" ? "●" : "◆"}</span>
@@ -2904,6 +3649,20 @@ export default function Simulator() {
                 <span className="visible-dot soft-visible-dot" style={{ opacity: body.visible ? 1 : .18 }} />
               </button>
             ))}
+            {cadBodies.map((body) => {
+              const roleLabel = body.role === "permanent_magnet"
+                ? `${getMaterial(body.magnet.materialId)?.shortLabel ?? "Custom magnet"} / ${body.magnet.gradeId}`
+                : body.role === "soft_magnetic"
+                  ? `${getSoftMaterial(body.softMaterial.materialId)?.shortName ?? "Custom soft material"} · μr ${round(body.softMaterial.relativePermeability, 0)}`
+                  : body.role === "ignored"
+                    ? "Ignored by renderer and solver"
+                    : CAD_STRUCTURAL_MATERIALS.find((material) => material.id === body.structuralMaterialId)?.name ?? "Nonmagnetic";
+              return <button key={body.id} className={`object-card cad-body-card ${selectedId === body.id ? "selected" : ""}`} onClick={() => setSelectedId(body.id)}>
+                <span className="object-icon">⬡</span>
+                <span><div className="object-name">{body.name}</div><div className="object-meta">CAD · {roleLabel}</div></span>
+                <span className="visible-dot cad-visible-dot" style={{ opacity: body.visible && body.role !== "ignored" ? 1 : .18, background: cadBodyColor(body) }} />
+              </button>;
+            })}
             {sensors.map((item) => {
               const model = SENSOR_MODELS[item.model];
               return <button key={item.id} className={`object-card ${selectedId === item.id ? "selected" : ""}`} onClick={() => setSelectedId(item.id)}>
@@ -2924,6 +3683,7 @@ export default function Simulator() {
                 <label>Frames / steps</label>
                 <EditableNumberInput
                   ariaLabel="Motion frame count"
+                  disabled={motionPreparing}
                   min={MIN_MOTION_STEPS}
                   max={MAX_MOTION_STEPS}
                   normalize={normalizeMotionSteps}
@@ -2935,6 +3695,32 @@ export default function Simulator() {
               </div>
               <div className="motion-frame-count"><span>Current frame</span><strong>{motionFrame} / {motionSteps}</strong></div>
             </div>
+            <details className="motion-load-options">
+              <summary>Force &amp; torque analysis{loadTarget ? " · "+loadTarget.name : ""}</summary>
+              <fieldset disabled={motionPreparing || motionPlaying}>
+                <div className="field"><label>Measure load on
+                  <select aria-label="Torque target magnet" value={loadTarget?.id ?? ""} onChange={e=>configureLoad({target:e.target.value})}>
+                    <option value="">Off · simulate fields only</option>
+                    {loadMagnets.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+                  </select>
+                </label></div>
+                {loadTarget && <>
+                  <div className="field"><label>Torque reference
+                    <select aria-label="Torque reference" value={loadSettings.reference} onChange={e=>configureLoad({reference:e.target.value as LoadSettings["reference"]})}>
+                      <option value="auto">{loadHinge ? "Saved hinge axis and pivot" : "Automatic · magnet center"}</option>
+                      <option value="center">Magnet center and world axis</option>
+                      <option value="world">Custom world pivot and axis</option>
+                    </select>
+                  </label></div>
+                  {loadSettings.reference === "world" && <TripleInput label="Torque pivot" unit="mm" value={loadSettings.pivot} onChange={pivot=>configureLoad({pivot})}/>}
+                  {(!loadHinge || loadSettings.reference!=="auto") && <TripleInput label="World torque axis" unit="" value={loadSettings.axis} onChange={axis=>configureLoad({axis})}/>}
+                  <label><input type="checkbox" checked={loadSettings.isolate} onChange={e=>configureLoad({isolate:e.target.checked})}/> Move only this magnet{loadHinge ? " and its saved hinge group" : ""}</label>
+                  <p className="hint">Other magnets still contribute. Prepare preview or refine all frames to measure. Positive axis torque follows the right-hand rule.</p>
+                  {!nonlinearCpuEnabled && (softBodies.some(b=>b.visible) || cadBodies.some(b=>b.visible && b.role==="soft_magnetic")) &&
+                    <p className="hint">Steel torque requires the CPU FEM simulator (start-cpu-simulator.ps1), not the linear viewport.</p>}
+                </>}
+              </fieldset>
+            </details>
             <input
               className="motion-scrubber"
               aria-label="Motion frame"
@@ -2947,6 +3733,7 @@ export default function Simulator() {
               onChange={(event) => showMotionFrame(Number(event.target.value))}
             />
             {motionPreparing && <div className="motion-progress"><i style={{ width: `${motionProgress * 100}%` }} /></div>}
+            {motionError && <p role="alert" className="hint">{motionError}</p>}
             <div className="motion-actions">
               <button className="primary-btn" disabled={motionObjectCount === 0} onClick={motionPreparing ? cancelMotionPreparation : toggleMotionSimulation}>{motionPreparing ? "Cancel" : motionButtonLabel}</button>
               <button className="secondary-btn" disabled={!motionFrames || motionPreparing} onClick={resetMotionSimulation}>Reset</button>
@@ -2956,7 +3743,8 @@ export default function Simulator() {
               <button className="secondary-btn" disabled={!motionFrames || motionFrame <= 1} onClick={() => showMotionFrame(motionFrame - 1)}>Previous frame</button>
               <button className="secondary-btn" disabled={!motionFrames || motionFrame >= motionSteps} onClick={() => showMotionFrame(motionFrame + 1)}>Next frame</button>
             </div>
-            <p className="hint">FluxLab solves and caches every magnet, soft-plate, and sensor transform before smooth playback. Preview is faster; refinement rebuilds the full frame cache.</p>
+            {loadRows.length>0 && <MotionLoadResults rows={loadRows} frame={motionFrame} onFrame={showMotionFrame}/>}
+            <p className="hint">Prepared frames follow prescribed motion. Magnetic loads do not drive playback, simulate contact, or predict a snap-back time.</p>
           </section>
 
           <section className="side-section benchmark-library">
@@ -3028,11 +3816,12 @@ export default function Simulator() {
           )}
 
           <section className="side-section">
-            <div className="section-head"><span className="section-title">Material solver</span><span className={`material-quality ${materialQuality}`}>{materialQuality}</span></div>
-            {softBodies.length === 0 ? (
-              <p className="hint">Add a soft plate to enable the linear material-response solver.</p>
+            <div className="section-head"><span className="section-title">Material solver</span><span className={`material-quality ${simulation?.material_solver.quality ?? materialQuality}`}>{simulation?.material_solver.quality ?? materialQuality}</span></div>
+            {!softBodies.some((body) => body.visible) && !cadBodies.some((body) => body.visible && body.role === "soft_magnetic") ? (
+              <p className="hint">Add a soft plate or assign an imported CAD body as soft magnetic to enable {nonlinearCpuEnabled ? "the CPU finite-element material solver" : "the linear material-response solver"}.</p>
             ) : (
               <>
+                {nonlinearCpuEnabled && (busy || motionPreparing) && <p className="hint" role="status">{cpuSolveProgress?.iteration != null ? `CPU steel solve · Newton step ${cpuSolveProgress.iteration}${cpuSolveProgress.residual != null ? ` · residual ${cpuSolveProgress.residual.toExponential(2)}` : ""}` : "Preparing CPU steel solve…"} The last successful field remains visible.</p>}
                 <div className="mechanical-grid">
                   <span>Mesh cells</span><b>{simulation?.material_solver.cell_count ?? "—"}</b>
                   <span>Last solve</span><b>{simulation ? `${round(simulation.material_solver.solve_ms, 1)} ms` : "—"}</b>
@@ -3047,14 +3836,14 @@ export default function Simulator() {
 
           <section className="side-section">
             <div className="section-title" style={{ marginBottom: 8 }}>Model boundary</div>
-            <p className="hint">Permanent magnets retain fixed polarization. Soft plates use a static linear susceptibility model with interacting mesh cells. Saturation is diagnosed but not solved; hysteresis, remanence, eddy currents, heating, forces, and irreversible effects remain outside v1.</p>
+            <p className="hint">{nonlinearCpuEnabled ? "Permanent magnets retain fixed polarization. CPU FEM evaluates AISI 1008 using its sourced nonlinear B–H approximation; other material snapshots remain linear with saturation warnings. Hysteresis, irreversible demagnetization, eddy currents, heating, and mechanical contact dynamics are not modeled. Numerical checks are not physical bench validation." : "Permanent magnets retain fixed polarization. Motion analysis can measure magnet-to-magnet force and torque. The linear steel preview diagnoses saturation but does not solve it; steel torque requires the CPU FEM simulator. No hysteresis, irreversible demagnetization, or contact dynamics."}</p>
           </section>
         </aside>
 
         <section className="center">
           <div className="viewport">
             <div className="canvas-wrap">
-              <MagneticScene magnets={sceneMagnets} softBodies={sceneSoftBodies} sensors={sceneSensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateViewportMagnetTransform(id, { position })} onMagnetRotate={(id, rotation) => updateViewportMagnetTransform(id, { rotation })} onSoftBodyMove={(id, position) => updateViewportSoftBodyTransform(id, { position })} onSoftBodyRotate={(id, rotation) => updateViewportSoftBodyTransform(id, { rotation })} onSensorMove={(id, position) => updateViewportSensorTransform(id, { position })} onSensorRotate={(id, rotation) => updateViewportSensorTransform(id, { rotation })} onDraggingChange={setTransformDragging} transformMode={transformMode} transformLocked={transformEditingLocked} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showArrows={showArrows} showLines={showLines} fieldLinesStale={fieldLinesStale} showMeshDebug={showMeshDebug} showSensitiveAxes={showSensitiveAxes} theme={theme} />
+              <MagneticScene magnets={sceneMagnets} softBodies={sceneSoftBodies} cadBodies={sceneCadBodies} sensors={sceneSensors} simulation={simulation} selectedId={selectedId} onSelect={setSelectedId} onMagnetMove={(id, position) => updateViewportMagnetTransform(id, { position })} onMagnetRotate={(id, rotation) => updateViewportMagnetTransform(id, { rotation })} onSoftBodyMove={(id, position) => updateViewportSoftBodyTransform(id, { position })} onSoftBodyRotate={(id, rotation) => updateViewportSoftBodyTransform(id, { rotation })} onCadBodyMove={(id, position) => updateViewportCadBodyTransform(id, { position })} onCadBodyRotate={(id, rotation) => updateViewportCadBodyTransform(id, { rotation })} onSensorMove={(id, position) => updateViewportSensorTransform(id, { position })} onSensorRotate={(id, rotation) => updateViewportSensorTransform(id, { rotation })} onDraggingChange={setTransformDragging} transformMode={transformMode} transformLocked={transformEditingLocked} translationSnapMm={translationSnapMm} rotationSnapDeg={rotationSnapDeg} showArrows={showArrows} showLines={showLines} fieldLinesStale={fieldLinesStale} showMeshDebug={showMeshDebug} showSensitiveAxes={showSensitiveAxes} theme={theme} />
             </div>
             <div className="view-toolbar">
               <button disabled={transformEditingLocked} className={transformMode === "translate" ? "primary-btn" : "icon-btn"} onClick={() => setTransformMode("translate")}>Move</button>
@@ -3304,7 +4093,7 @@ export default function Simulator() {
                     <div className="settings-action-row">
                       <button className="primary-btn" disabled={projectLibraryBusy || projectLibraryStatus.ahead === 0} onClick={pushGitHubProjectLibrary}>Push now</button>
                       <button className="secondary-btn" disabled={projectLibraryBusy} onClick={syncGitHubProjectLibrary}>Sync</button>
-                      <button className="secondary-btn" disabled={projectLibraryBusy} onClick={exportCurrentProject}>Export JSON</button>
+                      <button className="secondary-btn" disabled={projectLibraryBusy} onClick={exportCurrentProject}>Export .fluxlab</button>
                     </div>
                     <button className="settings-text-button danger-btn" disabled={projectLibraryBusy} onClick={disconnectGitHubProjectLibrary}>Disconnect GitHub</button>
                   </div> : <form className="github-connect-form" onSubmit={connectGitHubProjectLibrary}>
@@ -3425,6 +4214,8 @@ export default function Simulator() {
                 <p className="hint">Choose shortcuts for common scene actions. Click a shortcut, then press the replacement key combination.</p>
                 <div className="keybind-list">
                   {([
+                    { action: "undo", label: "Undo", description: "Restores the previous object or motion edit. A complete gizmo drag is one step." },
+                    { action: "redo", label: "Redo", description: "Reapplies an undone scene edit. A new edit clears the redo stack." },
                     { action: "copy", label: "Copy object", description: "Copies the selected magnet, soft plate, or sensor and its motion target." },
                     { action: "paste", label: "Paste object", description: "Creates a new object and offsets its start and end positions by 2 mm on X." },
                     { action: "addObject", label: "Add object", description: "Opens the scene-object picker for magnets, soft plates, and sensors." },
@@ -3458,7 +4249,7 @@ export default function Simulator() {
                     announceShortcut("Scene shortcuts reset");
                   }}
                 >Reset scene shortcut defaults</button>
-                <p className="hint keybind-note">Keybinds are saved for this browser, not inside project files. Object shortcuts are ignored while you type in a text box, number field, or menu; Quick save remains available while editing. Paste is disabled while prepared motion frames are active; choose Start or End to clear them.</p>
+                <p className="hint keybind-note">Keybinds are saved for this browser, not inside project files. Object shortcuts are ignored while you type in a text box, number field, or menu; Quick save remains available while editing. Undo/Redo keep up to 50 scene edits in session memory and reset when opening a project, starting a new project, or loading/removing a benchmark. They do not change saved files or Git history. Paste is disabled while prepared motion frames are active; choose Start or End to clear them.</p>
               </section> : <section className="side-section version-history-section" role="tabpanel">
                 <div className="section-head">
                   <span className="section-title">{projectName}</span>
@@ -3580,7 +4371,17 @@ export default function Simulator() {
                   </div>
                   <TripleInput disabled={transformEditingLocked} label="End position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selected.id, { position })} />
                   <TripleInput disabled={transformEditingLocked} label="End rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selected.id, { rotation })} />
-                  <p className="hint">This magnet moves and rotates linearly from its captured start to these values while all other magnets follow their own targets.</p>
+                  {selectedMotionTarget.hinge ? <>
+                    <TripleInput disabled={transformEditingLocked} label="Hinge pivot" value={selectedMotionTarget.hinge.pivot} unit="mm" onChange={pivot=>setNativeHinge(selected,{...selectedMotionTarget.hinge!,pivot})}/>
+                    <TripleInput disabled={transformEditingLocked} label="Hinge axis" value={selectedMotionTarget.hinge.axis} unit="" onChange={axis=>setNativeHinge(selected,{...selectedMotionTarget.hinge!,axis})}/>
+                    <label>Signed hinge travel (°) <EditableNumberInput ariaLabel="Signed hinge travel" value={selectedMotionTarget.hinge.angleDeg} disabled={transformEditingLocked}
+                      min={-180} max={180} precision={2} step={1} onCommit={angleDeg=>setNativeHinge(selected,{...selectedMotionTarget.hinge!,angleDeg})}/></label>
+                    <p className="hint">The magnet follows this world-space hinge. Editing end position or rotation switches back to ordinary interpolation.</p>
+                  </> : <>
+                    <button className="secondary-btn" disabled={transformEditingLocked} onClick={()=>setNativeHinge(selected,
+                      {kind:"hinge",pivot:[...selected.position],axis:[0,0,1],angleDeg:0})}>Define hinge motion</button>
+                    <p className="hint">Ordinary motion interpolates position and rotation. Defining a hinge replaces this end target with a rotation from Start.</p>
+                  </>}
                 </section>
               )}
               <section className="side-section geometry-section">
@@ -3637,8 +4438,12 @@ export default function Simulator() {
                     <span>Reference temp.</span><b>{selectedSoftMaterial.referenceTemperatureC} °C</b>
                     <span>Heat treatment</span><b>{selectedSoftMaterial.heatTreatment}</b>
                   </div>
-                  <p className="hint">{selectedSoftMaterial.permeabilityBasis}</p>
-                  <p className="hint">{selectedSoftMaterial.limitations}</p>
+                  <p className="hint">{nonlinearCpuEnabled && selectedSoftBody.materialId === "aisi-1008-linear-screening"
+                    ? "CPU mode solves the generic nonlinear Modelica B–H curve; the saved secant permeability is retained for project compatibility, not frozen into this solve. Source coverage, mesh convergence and bench validation remain separate checks."
+                    : selectedSoftMaterial.permeabilityBasis}</p>
+                  <p className="hint">{nonlinearCpuEnabled && selectedSoftBody.materialId === "aisi-1008-linear-screening"
+                    ? "The 1.6 T reference remains an engineering guard, not a certified saturation polarization. No hysteresis, stock-specific characterization or physical bench validation is provided."
+                    : selectedSoftMaterial.limitations}</p>
                 </div>}
                 {selectedSoftBody.materialId === CUSTOM_SOFT_MATERIAL_ID && <>
                   <div className="field" style={{ marginTop: 9 }}><label>Reference / source name</label><input value={selectedSoftBody.sourceName} onChange={(event) => updateSoftBody(selectedSoftBody.id, { sourceName: event.target.value })} /></div>
@@ -3649,14 +4454,14 @@ export default function Simulator() {
               </section>
 
               <section className="side-section soft-validity-card">
-                <div className="section-head"><span className="section-title">Linear-model validity</span><span className={`validity-badge ${selectedSoftResult?.validity ?? "pending"}`}>{selectedSoftResult?.validity.replaceAll("_", " ") ?? "calculating"}</span></div>
+                <div className="section-head"><span className="section-title">{nonlinearCpuEnabled ? "CPU material checks" : "Linear-model validity"}</span><span className={`validity-badge ${selectedSoftResult?.validity ?? "pending"}`}>{selectedSoftResult?.validity.replaceAll("_", " ") ?? "calculating"}</span></div>
                 <div className="mechanical-grid">
                   <span>Peak polarization</span><b>{selectedSoftResult ? `${round(selectedSoftResult.peak_polarization_t, 4)} T` : "—"}</b>
                   <span>Mean polarization</span><b>{selectedSoftResult ? `${round(selectedSoftResult.mean_polarization_t, 4)} T` : "—"}</b>
-                  <span>Saturation ratio</span><b>{selectedSoftResult ? `${round(selectedSoftResult.saturation_ratio * 100, 1)}%` : "—"}</b>
+                  <span>{selectedSoftResult?.response_model?.mode === "nonlinear_bh" ? "Linear guard ratio" : "Saturation ratio"}</span><b>{selectedSoftResult ? `${round(selectedSoftResult.saturation_ratio * 100, 1)}%` : "—"}</b>
                   <span>Mesh cells</span><b>{selectedSoftResult?.cell_count ?? "—"}</b>
                 </div>
-                <p className="hint">This is a validity diagnostic, not nonlinear saturation. Near 75% the constant-μ approximation weakens; at 100% the result is an extrapolation.</p>
+                <p className="hint">{nonlinearCpuEnabled ? "AISI 1008 uses the generic nonlinear source curve. Other materials retain constant permeability and the reference-based linear warnings. Polarization peaks are sampled; these diagnostics do not establish force convergence or physical validation." : "This is a validity diagnostic, not nonlinear saturation. Near 75% the constant-μ approximation weakens; at 100% the result is an extrapolation."}</p>
               </section>
 
               <section className="side-section">
@@ -3678,6 +4483,82 @@ export default function Simulator() {
                 </div>
                 <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}><input type="checkbox" checked={selectedSoftBody.visible} onChange={(event) => updateSoftBody(selectedSoftBody.id, { visible: event.target.checked })} /><span className="object-name">Visible and active</span></label>
                 <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => deleteSoftBody(selectedSoftBody.id)}>Delete soft plate</button>
+              </section>
+            </>
+          ) : selectedCadBody ? (
+            <>
+              <section className="side-section">
+                <div className="section-head">
+                  <span className="section-title">Imported CAD body</span>
+                  <span className="settings-section-tag">STEP</span>
+                </div>
+                <div className="field"><label>Name</label><input value={selectedCadBody.name} onChange={(event) => updateImportedCadBody(selectedCadBody.id, { name: event.target.value })} /></div>
+                <div className="cad-source-summary">
+                  <span className="cad-import-body-color" style={{ background: cadBodyColor(selectedCadBody) }} aria-hidden="true" />
+                  <div><strong>{selectedCadBody.sourceFileName}</strong><small>Source solid {selectedCadBody.sourceId}</small></div>
+                </div>
+              </section>
+
+              <section className="side-section">
+                <div className="section-title" style={{ marginBottom: 9 }}>Material and simulation role</div>
+                <CadBodyMaterialFields body={selectedCadBody} nonlinearCpu={nonlinearCpuEnabled} onChange={(next) => updateImportedCadBody(selectedCadBody.id, next)} />
+              </section>
+
+              {selectedCadBody.role === "soft_magnetic" && <section
+                className="side-section soft-validity-card"
+                data-cad-body-id={selectedCadBody.id}
+                data-material-result-ids={simulation?.soft_material_results.map((result) => result.id).join(",") ?? ""}
+              >
+                <div className="section-head"><span className="section-title">{nonlinearCpuEnabled ? "CPU material checks" : "Linear-model validity"}</span><span className={`validity-badge ${selectedCadSoftResult?.validity ?? "pending"}`}>{selectedCadSoftResult?.validity.replaceAll("_", " ") ?? "calculating"}</span></div>
+                <div className="mechanical-grid">
+                  <span>Peak polarization</span><b>{selectedCadSoftResult ? `${round(selectedCadSoftResult.peak_polarization_t, 4)} T` : "—"}</b>
+                  <span>Mean polarization</span><b>{selectedCadSoftResult ? `${round(selectedCadSoftResult.mean_polarization_t, 4)} T` : "—"}</b>
+                  <span>{selectedCadSoftResult?.response_model?.mode === "nonlinear_bh" ? "Linear guard ratio" : "Saturation ratio"}</span><b>{selectedCadSoftResult ? `${round(selectedCadSoftResult.saturation_ratio * 100, 1)}%` : "—"}</b>
+                  <span>Solved tetrahedra</span><b>{selectedCadSoftResult?.cell_count ?? "—"}</b>
+                  <span>Mesh volume error</span><b>{selectedCadSoftResult?.mesh_volume_error_relative != null ? `${round(selectedCadSoftResult.mesh_volume_error_relative * 100, 2)}%` : "Not checked"}</b>
+                  <span>Volume check</span><b>{selectedCadSoftResult?.mesh_volume_check ?? "Unavailable"}</b>
+                  {selectedCadSoftResult?.curve_coverage_exceeded_fraction != null && <>
+                    <span>Outside curve · sites</span><b>{round(selectedCadSoftResult.curve_coverage_exceeded_fraction * 100, 4)}%</b>
+                    {selectedCadSoftResult.curve_coverage_exceeded_volume_fraction != null && <><span>Outside curve · volume</span><b>{round(selectedCadSoftResult.curve_coverage_exceeded_volume_fraction * 100, 4)}%</b></>}
+                    <span>Maximum sampled H</span><b>{selectedCadSoftResult.volume_quadrature_audit ? `${round(selectedCadSoftResult.volume_quadrature_audit.maximum_h_am, 0)} A/m` : "—"}</b>
+                    <span>Source H limit</span><b>{selectedCadSoftResult.volume_quadrature_audit?.curve_last_h_am != null ? `${round(selectedCadSoftResult.volume_quadrature_audit.curve_last_h_am, 0)} A/m` : "—"}</b>
+                  </>}
+                  <span>Force convergence</span><b>Not established</b>
+                </div>
+                <p className="hint">{simulation?.material_solver.mode === "cpu_fem" ? "CPU finite elements use the closed surface. AISI 1008 uses a generic sourced nonlinear B–H curve; other materials retain their linear snapshot and saturation warnings. Mean polarization is volume-weighted; the peak is sampled, not a proven global maximum. Volume and curve coverage do not establish force convergence or physical bench validation." : "Mean polarization is volume-weighted. Mesh volume must agree with the CAD solid within 1%, but passing that check does not prove field or force convergence. This is a linear Method-of-Moments approximation: near 75% of the saturation reference treat it cautiously; at 100% it is an extrapolation, not a nonlinear saturation solution."}</p>
+              </section>}
+
+              <section className="side-section">
+                <div className="section-title" style={{ marginBottom: 9 }}>Current / start transform</div>
+                <TripleInput disabled={transformEditingLocked} label="Position" value={selectedCadBody.position} unit="mm" onChange={(position) => updateImportedCadBody(selectedCadBody.id, { position })} />
+                <TripleInput disabled={transformEditingLocked} label="Rotation" value={selectedCadBody.rotation} unit="°" onChange={(rotation) => updateImportedCadBody(selectedCadBody.id, { rotation })} />
+              </section>
+              {selectedMotionTarget && <section className="side-section motion-target-section">
+                <div className="section-head"><span className="section-title">End transform</span><button className="icon-btn" disabled={transformEditingLocked} onClick={() => updateMotionTarget(selectedCadBody.id, { position: [...selectedCadBody.position] as Vec3, rotation: [...selectedCadBody.rotation] as Vec3, hinge: undefined })}>Use current</button></div>
+                {selectedMotionTarget.hinge && <>
+                  <div className="field" style={{ marginBottom: 9 }}><label>Hinge travel</label><div className="field-unit"><EditableNumberInput ariaLabel="Hinge travel angle" disabled={transformEditingLocked} min={-180} max={180} precision={2} step={.5} value={selectedMotionTarget.hinge.angleDeg} onCommit={(angle) => updateCadHingeAngle(selectedCadBody, selectedMotionTarget, angle)} /><span>°</span></div></div>
+                  <TripleInput disabled label="Hinge pivot" value={selectedMotionTarget.hinge.pivot} unit="mm" onChange={() => {}} />
+                  <TripleInput disabled label="Hinge axis" value={selectedMotionTarget.hinge.axis} unit="" onChange={() => {}} />
+                  {selectedMotionTarget.hinge.seatingTranslation && <TripleInput disabled label="Seating translation" value={selectedMotionTarget.hinge.seatingTranslation} unit="mm" onChange={() => {}} />}
+                </>}
+                <TripleInput disabled={transformEditingLocked || Boolean(selectedMotionTarget.hinge)} label="End position" value={selectedMotionTarget.position} unit="mm" onChange={(position) => updateMotionTarget(selectedCadBody.id, { position, hinge: undefined })} />
+                <TripleInput disabled={transformEditingLocked || Boolean(selectedMotionTarget.hinge)} label="End rotation" value={selectedMotionTarget.rotation} unit="°" onChange={(rotation) => updateMotionTarget(selectedCadBody.id, { rotation, hinge: undefined })} />
+                <p className="hint">{selectedMotionTarget.hinge?.seatingTranslation ? "Prescribed flush seating: rotate about the imported hinge, then translate to close the rear-face gap. This is not a fixed-hinge or contact-physics solution. Bodies sharing this motion stay rigidly aligned." : selectedMotionTarget.hinge ? "This body follows an exact circular arc around the imported hinge. Bodies sharing the hinge remain rigidly aligned at every frame." : "Motion preserves this body’s imported mesh and interpolates its rigid transform. A soft-magnetic body is re-solved at every prepared frame."}</p>
+              </section>}
+
+              <section className="side-section geometry-section">
+                <div className="section-title" style={{ marginBottom: 8 }}>Imported geometry</div>
+                <div className="mechanical-grid">
+                  <span>Envelope</span><b>{selectedCadBody.boundsMm.dimensions.map((value) => round(value, 2)).join(" × ")} mm</b>
+                  <span>Volume</span><b>{round(selectedCadBody.volumeMm3, 2)} mm³</b>
+                  <span>Surface</span><b>{selectedCadBody.diagnostics.triangleCount.toLocaleString()} triangles</b>
+                  <span>Topology</span><b>{selectedCadBody.diagnostics.closed ? "Closed solid" : `${selectedCadBody.diagnostics.openEdgeCount} open edges`}</b>
+                  <span>Preview mesh</span><b>{selectedCadBody.diagnostics.previewCellCount} tetrahedra</b>
+                  <span>Refined mesh</span><b>{selectedCadBody.diagnostics.refinedCellCount} tetrahedra</b>
+                </div>
+                <p className="hint">Geometry dimensions are read-only in v1. Edit the source in Fusion and re-import it when the solid changes.</p>
+                {selectedCadBody.role !== "ignored" && <label className="object-card" style={{ gridTemplateColumns: "auto 1fr", cursor: "pointer" }}><input type="checkbox" checked={selectedCadBody.visible} onChange={(event) => updateImportedCadBody(selectedCadBody.id, { visible: event.target.checked })} /><span className="object-name">Visible and active</span></label>}
+                <button className="secondary-btn danger-btn" style={{ width: "100%", marginTop: 8 }} onClick={() => deleteImportedCadBody(selectedCadBody.id)}>Delete imported body</button>
               </section>
             </>
           ) : selectedSensor ? (

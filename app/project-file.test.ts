@@ -11,6 +11,7 @@ import {
 import type { Magnet, Sensor } from "./reference-benchmarks.ts";
 import type { SceneTransforms } from "./motion-simulation.ts";
 import type { SoftMagneticBody } from "./soft-magnetic-materials.ts";
+import type { CadAssembly } from "./cad-assembly.ts";
 
 const magnets: Magnet[] = [{
   id: "magnet-round-trip",
@@ -65,20 +66,82 @@ const sensors: Sensor[] = [{
   supplyVoltage: 3.3,
 }];
 
+const cadAssemblies: CadAssembly[] = [{
+  id: "cad-assembly-round-trip",
+  name: "Fusion switch housing",
+  sourceFileName: "switch.step",
+  sourceFormat: "step",
+  sourceSha256: "a".repeat(64),
+  unit: "mm",
+  importedAt: "2026-11-12T20:00:00.000Z",
+  mesher: "Gmsh test",
+  boundsMm: { minimum: [0, 0, 0], maximum: [1, 1, 1], dimensions: [1, 1, 1] },
+  warnings: [],
+  bodies: [{
+    id: "cad-body-round-trip",
+    assemblyId: "cad-assembly-round-trip",
+    sourceId: "fusion-body-1",
+    sourceFileName: "switch.step",
+    name: "Imported N35 magnet",
+    position: [5, 6, 7],
+    rotation: [0, 90, 0],
+    boundsMm: { minimum: [0, 0, 0], maximum: [1, 1, 1], dimensions: [1, 1, 1] },
+    volumeMm3: 1 / 6,
+    color: "#b34b48",
+    role: "permanent_magnet",
+    structuralMaterialId: "abs",
+    visible: true,
+    surfaceMesh: {
+      vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+      triangles: [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+    },
+    physicsMeshes: {
+      preview: { vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], tetrahedra: [[0, 1, 2, 3]], cellCount: 1 },
+      refined: { vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], tetrahedra: [[0, 1, 2, 3]], cellCount: 1 },
+    },
+    magnet: {
+      materialId: "ndfeb-sintered",
+      gradeId: "N35",
+      remanenceBand: "average",
+      temperatureC: 20,
+      remanence: 1195,
+      polarity: 1,
+      magnetizationDirection: [0, 0, 1],
+    },
+    softMaterial: {
+      materialId: "cartech-electrical-iron",
+      relativePermeability: 3500,
+      saturationReferenceT: 2.14,
+      coercivityAm: 79.6,
+      referenceTemperatureC: 20,
+      sourceName: "fixture",
+      sourceUrl: "https://example.com",
+      notes: "fixture",
+    },
+    diagnostics: { closed: true, openEdgeCount: 0, triangleCount: 4, previewCellCount: 1, refinedCellCount: 1 },
+  }],
+}];
+
 const targets: SceneTransforms = {
   "magnet-round-trip": { position: [-2.5, 1.5, 2.5], rotation: [0, 102.5, 5] },
   "soft-round-trip": { position: [4.5, -2.25, -3.25], rotation: [15, 25, 35] },
   "sensor-tmag5170": { position: [0, 0, -4], rotation: [0, 0, 0] },
   "sensor-drv5055": { position: [-1.25, 3.5, -5.25], rotation: [90, 15, 180] },
+  "cad-body-round-trip": {
+    position: [6, 7, 8],
+    rotation: [0, 100, 0],
+    hinge: { kind: "hinge", pivot: [5, 6, 9], axis: [0, 1, 0], angleDeg: 10, seatingTranslation: [.31, 0, -.07] },
+  },
 };
 
-test("version-7 Save/Open round trip preserves soft plates and the complete scene", () => {
+test("version-8 Save/Open round trip preserves imported CAD, soft plates, and the complete scene", () => {
   const saved = createFluxLabProject({
     projectId: "project-round-trip",
     projectName: "Four-magnet switch study",
     savedAt: "2026-08-10T20:42:18.000-07:00",
     magnets,
     softBodies,
+    cadAssemblies,
     sensors,
     plane: "yz",
     planeOffset: 2.5,
@@ -90,16 +153,17 @@ test("version-7 Save/Open round trip preserves soft plates and the complete scen
   });
   const opened = parseFluxLabProjectJson(JSON.stringify(saved));
 
-  assert.equal(saved.version, 7);
+  assert.equal(saved.version, 8);
   assert.equal(saved.projectId, "project-round-trip");
   assert.equal(saved.name, "Four-magnet switch study");
   assert.equal(saved.savedAt, "2026-08-11T03:42:18.000Z");
-  assert.equal(opened.sourceVersion, 7);
+  assert.equal(opened.sourceVersion, 8);
   assert.equal(opened.projectId, "project-round-trip");
   assert.equal(opened.name, "Four-magnet switch study");
   assert.equal(opened.savedAt, "2026-08-11T03:42:18.000Z");
   assert.deepEqual(opened.magnets, magnets);
   assert.deepEqual(opened.softBodies, softBodies);
+  assert.deepEqual(opened.cadAssemblies, cadAssemblies);
   assert.deepEqual(opened.sensors, sensors);
   assert.deepEqual(opened.view, {
     plane: "yz",
@@ -124,6 +188,7 @@ test("opening an older project supplies safe v7 defaults without inventing soft 
   assert.equal(opened.name, "Legacy fixture");
   assert.equal(opened.savedAt, undefined);
   assert.deepEqual(opened.softBodies, []);
+  assert.deepEqual(opened.cadAssemblies, []);
   assert.equal(opened.sensors.length, 1);
   assert.equal(opened.view.translationSnapMm, 0.5);
   assert.equal(opened.view.rotationSnapDeg, 5);
@@ -138,8 +203,9 @@ test("rotation snapping accepts fine increments and clamps unsafe project values
   assert.equal(normalizeRotationSnapDeg("not-a-number"), 5);
 });
 
-test("project names create readable, filesystem-safe JSON filenames", () => {
+test("project names create readable, filesystem-safe FluxLab package filenames", () => {
   assert.equal(projectNameFromFileName("C:\\Projects\\Key switch test.fluxlab.json"), "Key switch test");
-  assert.equal(projectDownloadFileName("  Key switch: rev / A.json  "), "Key switch- rev - A.json");
-  assert.equal(projectDownloadFileName(".json"), "Untitled.json");
+  assert.equal(projectNameFromFileName("C:\\Projects\\Key switch test.fluxlab"), "Key switch test");
+  assert.equal(projectDownloadFileName("  Key switch: rev / A.json  "), "Key switch- rev - A.fluxlab");
+  assert.equal(projectDownloadFileName(".json"), "Untitled.fluxlab");
 });

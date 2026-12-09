@@ -102,6 +102,23 @@
       "sourceName": "TDK SIFERRIT N87 material data",
       "sourceUrl": "https://www.tdk-electronics.tdk.com/download/528882/3226013b0ed82a6a2af3666f537cbf83/pdf-n87.pdf",
       "limitations": "The published saturation reference is measured at 10 kHz and H=1200 A/m; v1 is a static linear approximation."
+    },
+    {
+      "id": "aisi-1008-linear-screening",
+      "name": "AISI 1008 low-carbon steel (linear screening)",
+      "shortName": "AISI 1008",
+      "family": "Low-carbon steel",
+      "manufacturer": "Generic grade; not supplier-certified magnetic stock",
+      "condition": "Modelica reference curve; delivered cold-rolled/laser-cut condition is not characterized",
+      "relativePermeability": 2082.436333783092,
+      "permeabilityBasis": "Secant relative permeability evaluated at B=1.0 T using Modelica AISI_1008 mu_i=200, B_myMax=1.17 T, c_a=8100, c_b=2.59, n=10; frozen as a linear screening approximation",
+      "saturationReferenceT": 1.6,
+      "coercivityAm": 0,
+      "referenceTemperatureC": 20,
+      "heatTreatment": "No final magnetic anneal assumed. Cold work, cutting and forming can change the magnetic curve.",
+      "sourceName": "Modelica Standard Library AISI_1008 and mu_rApprox; generic reference, not a supplier measurement",
+      "sourceUrl": "https://github.com/modelica/ModelicaStandardLibrary/blob/v4.1.0/Modelica/Magnetic/FluxTubes/Material/SoftMagnetic/Steel/AISI_1008.mo",
+      "limitations": "The nonlinear source curve is NOT solved: mu_r is frozen at its 1.0 T secant value. The retained 1.6 T reference is an engineering caution threshold, NOT certified saturation polarization. Coercivity 0 is an unknown/unused placeholder, not a measured zero. Reference temperature 20 C is a project assumption; no temperature correction or supplier-specific B-H data is available. Not hardware force-qualified."
     }
   ]
 }
